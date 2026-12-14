@@ -1,0 +1,4 @@
+- insert:
+    - id: session-relay
+      name: '@local/dsh-session-relay'
+      config: {}

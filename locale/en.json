@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session relay",
+    "description": "Relay session history and attachments between machines through a shared folder, and create missing workspaces on first pull."
+  }
+}
