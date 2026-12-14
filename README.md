@@ -9,7 +9,7 @@
 在**每台**要接力的机器上（先把接力文件夹目录配好，见下文「配置」）：
 
 ```
-plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync#1150df7e56e4907a25311d0d830d8ac44b64a44e
+plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync#0c92891cf75b66d6539c02c8c1bf88e9fc46b926
 ```
 
 管理器会 `pnpm add`、把包写进 profile 的 `dependencies`、自动加入 `dsh.profile.bundles`
