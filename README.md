@@ -2,6 +2,28 @@
 
 在不同机器之间接力 DSH 会话历史与附件，并在首次拉取时创建缺失的工作区。
 
+## 安装
+
+仓库地址：<https://github.com/savageno1/dsh-session-sync>
+
+在**每台**要接力的机器上（先把接力文件夹目录配好，见下文「配置」）：
+
+```
+plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync#1150df7e56e4907a25311d0d830d8ac44b64a44e
+```
+
+管理器会 `pnpm add`、把包写进 profile 的 `dependencies`、自动加入 `dsh.profile.bundles`
+并应用插件自带的 `cordis.patch.yml`（entry id `session-relay`），无需手工改 profile 文件。
+
+也可以只写仓库名（装默认分支最新提交）：
+
+```
+plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync
+```
+
+> 本机若已用 `link:` 装着开发版，`install_bundle` 会因 `already-installed` 拒绝，先
+> `plugin_manager action=remove_bundle target=@local/dsh-session-relay` 再装。
+
 ## 它解决什么
 
 上班用的工作电脑上的 DSH 会话，回到家打开家里的 DSH 能直接接着聊——只要两台机器共用一个同步文件夹（iCloud Drive、坚果云、OneDrive、NAS 挂载等）。
