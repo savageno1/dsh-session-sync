@@ -1,10 +1,12 @@
 // dsh-session-relay: relay DSH session history between machines and
 // bootstrap workspaces on first pull.
 //
-// Sessions live in $DSH_HOME/sessions/<encoded-workspace>/session-<id>/,
-// attachments in $DSH_HOME/attachments/. The relay mirrors these to a
-// targetDir that is shared through a cloud folder or NAS. On pull it also
-// creates workspaces that are missing locally (git clone when repo is set).
+// Sessions live in $DSH_HOME/sessions/<project-key>/<id>/, attachments in
+// $DSH_HOME/attachments/. The relay mirrors these to a targetDir that is
+// shared through a cloud folder or NAS. On pull it also creates workspaces
+// that are missing locally (git clone when repo is set) and, for mapped
+// workspaces, moves the pulled sessions under the local path and rewrites
+// their header cwd so DSH attributes them to that workspace.
 //
 // The Settings page panel (lib/client.js) talks to this plugin through
 // loopback-only HTTP routes registered on ctx.webServer; configuration is
@@ -12,12 +14,16 @@
 // plugin config.
 
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import {
+  fullyQualifiedWorkspacePath, mergeDirectory, normalizeWorkspacePath, projectKey, readSessionHeader,
+  relocateSession, safeFolderName, sameWorkspacePath, sessionFingerprint, syncSessionCopy,
+} from './lib/relay.js';
 
 export const name = 'dsh-session-relay';
 
@@ -27,13 +33,21 @@ export const Config = z.object({
   // Folder (iCloud Drive, 坚果云, OneDrive, NAS mount...) that carries the
   // relay between machines. Empty default: $HOME/DSH-Sync.
   targetDir: z.string().default('').volatile(),
-  // Workspaces to bootstrap on pull: path must match the machine that
-  // recorded the sessions, repo is cloned when the local path is missing.
+  // Workspaces to bootstrap and map in both directions.
+  // Relay workspaces are folders inside the relay folder, named after the
+  // workspace (`name`). `localPath` is the DSH workspace directory this
+  // machine keeps; push writes the workspace's sessions into
+  // `<targetDir>/sessions/<name>`, pull restores them under `localPath`.
+  // `repo` is cloned when `localPath` is missing.
   workspaces: z.array(z.object({
     name: z.string(),
-    path: z.string(),
+    localPath: z.string().default(''),
     repo: z.string().default(''),
     branch: z.string().default('main'),
+    // Legacy fields of the path-only model: read for migration, dropped on save.
+    relayPath: z.string().default(''),
+    source: z.string().default(''),
+    path: z.string().default(''),
   })).default([]).volatile(),
 });
 
@@ -50,37 +64,37 @@ function expand(p) {
   return p;
 }
 
-function encodeWorkspace(absPath) {
-  return `--${absPath.replace(/^\//, '').replace(/\//g, '--')}--`;
-}
-
-function decodeWorkspace(dirName) {
-  if (!dirName.startsWith('--') || !dirName.endsWith('--')) return null;
-  const leaf = dirName.slice(2, -2);
-  return '/' + leaf.replace(/--/g, '/');
-}
-
 function sessionsRoot() {
   return join(dshHome(), 'sessions');
 }
 
-function listWorkspaceDirs() {
-  return listWorkspaceDirsIn(sessionsRoot());
-}
-
-function listWorkspaceDirsIn(root) {
-  if (!existsSync(root)) return [];
-  return readdirSync(root, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => ({ dirName: e.name, absPath: decodeWorkspace(e.name) }))
-    .filter((w) => w.absPath !== null);
-}
-
-function countSessions(workspaceAbsPath) {
-  const root = join(sessionsRoot(), encodeWorkspace(workspaceAbsPath));
-  if (!existsSync(root)) return 0;
-  return readdirSync(root, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && e.name.startsWith('session-')).length;
+/**
+ * Group stored sessions by the workspace path recorded in their header.
+ * Project directory names are lossy and platform-dependent, so the header is
+ * the only source of truth for which workspace a session belongs to.
+ * @param root - sessions root to scan.
+ * @returns Map keyed by cwd (or a bucket marker for headerless sessions).
+ */
+async function workspaceGroups(root) {
+  const groups = new Map();
+  if (!existsSync(root)) return groups;
+  for (const bucket of readdirSync(root, { withFileTypes: true })) {
+    if (!bucket.isDirectory()) continue;
+    const bucketDir = join(root, bucket.name);
+    let entries;
+    try { entries = readdirSync(bucketDir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const dir = join(bucketDir, entry.name);
+      const header = await readSessionHeader(dir);
+      const path = header && header.cwd ? header.cwd : '';
+      const key = path === '' ? `\u0000${bucket.name}` : path;
+      let group = groups.get(key);
+      if (group === undefined) groups.set(key, group = { path, bucket: bucket.name, sessions: [] });
+      group.sessions.push({ id: header ? header.id : entry.name, dirName: entry.name, dir });
+    }
+  }
+  return groups;
 }
 
 // Session ids are stored as `session-<uuid>` directory names; the host feed and
@@ -100,7 +114,7 @@ function readJsonFile(path) {
  * Sizes and mtimes are the sum/max over the session's own files, which is what
  * the sync comparison runs on.
  */
-function indexSessionDirs(root) {
+async function indexSessionDirs(root) {
   const out = new Map();
   if (!existsSync(root)) return out;
   for (const ws of readdirSync(root, { withFileTypes: true })) {
@@ -109,7 +123,7 @@ function indexSessionDirs(root) {
     let entries;
     try { entries = readdirSync(wdir, { withFileTypes: true }); } catch { continue; }
     for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith('session-')) continue;
+      if (!entry.isDirectory()) continue;
       const abs = join(wdir, entry.name);
       let size = 0;
       let mtime = 0;
@@ -121,10 +135,11 @@ function indexSessionDirs(root) {
           if (stat.mtimeMs > mtime) mtime = stat.mtimeMs;
         }
       } catch { continue; }
+      const header = await readSessionHeader(abs);
       out.set(entry.name, {
         id: entry.name,
         workspace: ws.name,
-        workspacePath: decodeWorkspace(ws.name),
+        workspacePath: header && header.cwd ? header.cwd : undefined,
         path: abs,
         size,
         mtime,
@@ -200,58 +215,77 @@ function plainWorkspaces(value) {
   if (!Array.isArray(list)) return [];
   return list.filter((w) => w !== null && typeof w === 'object').map((w) => ({
     name: typeof w.name === 'string' ? w.name : '',
-    path: typeof w.path === 'string' ? w.path : '',
+    // An entry stored by the path-only model keeps its workspace in `path`.
+    localPath: firstPath(w.localPath, w.path),
     repo: typeof w.repo === 'string' ? w.repo : '',
     branch: typeof w.branch === 'string' ? w.branch : 'main',
   }));
 }
 
-// Mirror src onto dest like `rsync -a --delete`, with a Node fallback.
-function mirror(src, dest) {
-  return new Promise((res, rej) => {
-    if (!existsSync(src)) return res(null); // nothing to sync
-    mkdirSync(dest, { recursive: true });
-    execFile('rsync', [
-      '-a', '--delete',
-      '--exclude=.DS_Store', '--exclude=*.lock', '--exclude=session.lock',
-      join(src, '/'), join(dest, '/'),
-    ], (err, stdout) => {
-      if (!err) return res('ok');
-      try { mirrorNode(src, dest); res('node-fallback'); } catch (e) { rej(e); }
-    });
-  });
+function firstPath(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  return '';
 }
 
-function mirrorNode(src, dest) {
-  if (!existsSync(src)) return;
-  mkdirSync(dest, { recursive: true });
-  const wanted = new Set();
-  const excluded = (name) => name === '.DS_Store' || name.endsWith('.lock');
-  const walk = (s, d) => {
-    for (const e of readdirSync(s, { withFileTypes: true })) {
-      const sp = join(s, e.name);
-      const dp = join(d, e.name);
-      if (e.isDirectory()) {
-        if (excluded(e.name)) continue;
-        mkdirSync(dp, { recursive: true }); walk(sp, dp);
-      }
-      else if (!e.name.startsWith('.') && !excluded(e.name)) {
-        copyFileSync(sp, dp);
-        wanted.add(dp.replace(dest + '/', ''));
-      }
-    }
-  };
-  walk(src, dest);
-  // delete extra entries under dest
-  const prune = (d) => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
-      const dp = join(d, e.name);
-      const rel = dp.replace(dest + '/', '');
-      if (e.isDirectory()) { prune(dp); }
-      else if (!wanted.has(rel) && !e.name.startsWith('.') && !excluded(e.name)) rmSync(dp, { force: true });
-    }
-  };
-  prune(dest);
+/**
+ * The usable mappings of one config: a local workspace that is fully
+ * qualified for this platform and a relay folder name derived from the
+ * workspace name, with neither side used twice (one relay folder maps to one
+ * local workspace and the other way round).
+ * @param config - normalized relay config.
+ * @returns mapping list.
+ */
+function workspaceMappings(config) {
+  const names = new Set();
+  const localKeys = new Set();
+  const mappings = [];
+  for (const ws of config.workspaces) {
+    const localPath = ws.localPath.trim();
+    if (localPath === '' || !fullyQualifiedWorkspacePath(localPath)) continue;
+    let name;
+    try { name = safeFolderName(ws.name.trim() || basename(localPath)); } catch { continue; }
+    const nameKey = name.toLowerCase();
+    const localKey = normalizeWorkspacePath(localPath);
+    if (names.has(nameKey) || localKeys.has(localKey)) continue;
+    names.add(nameKey);
+    localKeys.add(localKey);
+    mappings.push({ name, localPath, repo: ws.repo, branch: ws.branch });
+  }
+  return mappings;
+}
+
+/** The folder one mapping owns inside the relay folder. */
+function relayWorkspaceDir(target, mapping) {
+  return join(target, 'sessions', mapping.name);
+}
+
+/** Workspace folders inside the relay, with their session counts. */
+function relayFolders(root) {
+  if (!existsSync(root)) return [];
+  const folders = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    let sessions = 0;
+    try {
+      sessions = readdirSync(join(root, entry.name), { withFileTypes: true }).filter((child) => child.isDirectory()).length;
+    } catch { /* an unreadable folder reports 0 */ }
+    folders.push({ name: entry.name, sessions });
+  }
+  return folders.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** First workspace group whose recorded header path equals `path`. */
+function findGroup(groups, path) {
+  for (const group of groups.values()) {
+    if (group.path !== '' && sameWorkspacePath(group.path, path)) return group;
+  }
+  return undefined;
+}
+
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function awaitExecFile(cmd, args) {
@@ -364,6 +398,7 @@ class SessionRelayService extends Service {
         { path: `${API_ROOT}/config/update`, operation: async (input) => this.writeConfig(sub, input) },
         { path: `${API_ROOT}/push`, operation: async () => this.push() },
         { path: `${API_ROOT}/pull`, operation: async () => this.pull() },
+        { path: `${API_ROOT}/cleanup`, operation: async (input) => this.cleanup(input) },
         { path: `${API_ROOT}/status`, operation: async () => this.status() },
         { path: `${API_ROOT}/sessions`, operation: async () => this.sessions() },
       ].map((item) => ({
@@ -407,7 +442,15 @@ class SessionRelayService extends Service {
 
   async writeConfig(sub, input) {
     const patch = input && typeof input.patch === 'object' && input.patch !== null ? input.patch : {};
-    await sub.settings.update('session-relay', patch, input ? input.expectedRevision : undefined);
+    const next = { ...patch };
+    // A different relay folder invalidates every mapping: mappings are chosen
+    // from that folder's workspace list, so they are cleared here and the
+    // panel reloads the list of the new folder.
+    if (typeof next.targetDir === 'string'
+      && normalizeWorkspacePath(next.targetDir.trim()) !== normalizeWorkspacePath(this.readConfig().targetDir.trim())) {
+      next.workspaces = [];
+    }
+    await sub.settings.update('session-relay', next, input ? input.expectedRevision : undefined);
     const descriptor = sub.settings.describe().find((row) => row.ns === 'session-relay');
     return { config: this.readConfig(), revision: descriptor ? descriptor.revision : 0 };
   }
@@ -429,36 +472,109 @@ class SessionRelayService extends Service {
 
   /**
    * Sync is only allowed once a relay folder has been saved: without one there
-   * is no destination to mirror into, and silently falling back to the default
+   * is no destination to write to, and silently falling back to the default
    * folder would push a machine's sessions somewhere the user never chose.
+   * The path must also be fully qualified on this machine: a POSIX spelling on
+   * Windows would be resolved against the current drive and create
+   * directories outside the user's intent.
    */
   requireTarget() {
-    if (this.readConfig().targetDir.trim() === '') {
+    const config = this.readConfig();
+    if (config.targetDir.trim() === '') {
       throw new Error('尚未设置接力文件夹目录：请先在「设置 → 会话接力 → 功能设置」中填写并保存接力文件夹路径。');
     }
-    return this.targetDir();
+    const target = this.targetDir();
+    if (!fullyQualifiedWorkspacePath(target)) {
+      throw new Error(`接力文件夹路径在本机不是完全限定路径：'${target}'。请改为本机可访问的目录（例如 C:\\Syncthing\\DshSessionSync）。`);
+    }
+    if (!existsSync(target)) {
+      throw new Error(`接力文件夹不存在：'${target}'。请先确认云盘 / Syncthing 等已挂载，再在设置里填写该目录。`);
+    }
+    return target;
   }
 
-  // Push: local sessions -> shared folder (run on the machine you leave).
+  /**
+   * Push: this machine's mapped sessions -> shared folder.
+   *
+   * Every session of a mapped local workspace is stored in that workspace's
+   * relay folder (`<targetDir>/sessions/<name>`, created from the workspace
+   * name), so the shared folder only ever holds relay workspaces and both
+   * machines read the same layout. The header keeps the pusher's spelling;
+   * pull rewrites it for the receiving machine. A conflicting shared copy is
+   * overwritten: push wins.
+   */
   async push() {
     const target = this.requireTarget();
-    const jobs = ['sessions', 'attachments'].map((name) =>
-      mirror(join(dshHome(), name), join(target, name)));
-    const [s, a] = await Promise.all(jobs);
+    const mappings = workspaceMappings(this.readConfig());
+    if (mappings.length === 0) {
+      throw new Error('尚未配置可用的工作区映射：请为接力工作区选择本机工作区目录。');
+    }
+    // Attachments are content-addressed, so they are merged, never deleted.
+    const attachments = mergeDirectory(join(dshHome(), 'attachments'), join(target, 'attachments'));
+    const migrated = await this.migrateSharedWorkspaces(target, mappings);
+    const groups = await workspaceGroups(sessionsRoot());
+    const workspaces = [];
+    const sessions = [];
+    for (const mapping of mappings) {
+      const summary = {
+        name: mapping.name, localPath: mapping.localPath,
+        copied: 0, overwritten: 0, unchanged: 0, skippedRunning: 0, failed: 0,
+      };
+      if (!existsSync(mapping.localPath)) {
+        workspaces.push({ ...summary, status: 'local-missing' });
+        continue;
+      }
+      const folder = relayWorkspaceDir(target, mapping);
+      mkdirSync(folder, { recursive: true });
+      const group = findGroup(groups, mapping.localPath);
+      if (group === undefined) {
+        workspaces.push({ ...summary, status: 'no-sessions' });
+        continue;
+      }
+      for (const session of group.sessions) {
+        if (this.isLive(session.id)) { summary.skippedRunning += 1; continue; }
+        const destDir = join(folder, session.dirName);
+        try {
+          // The shared copy keeps the pusher's own header; pull rewrites it.
+          const outcome = await syncSessionCopy(session.dir, destDir, undefined, { overwrite: true });
+          summary[outcome] += 1;
+          sessions.push({ id: session.id, folder: mapping.name, localPath: mapping.localPath, status: outcome });
+        } catch (error) {
+          summary.failed += 1;
+          sessions.push({
+            id: session.id, folder: mapping.name, localPath: mapping.localPath,
+            status: 'failed', error: messageOf(error),
+          });
+        }
+      }
+      workspaces.push({ ...summary, status: 'ok' });
+    }
+    await this.recordManifest(target, sessions, 'push');
     this.sessionsCache.at = 0;
-    return {
-      targetDir: target,
-      mode: s === 'node-fallback' && a === 'node-fallback' ? 'node-fallback' : 'rsync',
-      detail: `${basename(target)}/sessions + attachments 已推送(${s ? 'ok' : 'skipped'},${a ? 'ok' : 'skipped'})`,
-    };
+    return { targetDir: target, attachments, migrated, workspaces, sessions };
+  }
+
+  /** Whether the Host currently holds this Session live (open in a client, running, ...). */
+  isLive(id) {
+    const live = this.ctx.get('sessions');
+    if (live === undefined || typeof live.get !== 'function') return false;
+    for (const spelling of [id, id.startsWith('session-') ? id.slice(8) : `session-${id}`]) {
+      try { if (live.get(spelling) !== undefined) return true } catch { /* ignore */ }
+    }
+    return false;
   }
 
   // Bootstrap configured workspaces that do not exist locally yet.
   async bootstrapWorkspaces() {
     const results = [];
     for (const ws of this.readConfig().workspaces) {
-      const path = expand(ws.path);
-      if (!path) { results.push({ name: ws.name, path: '', status: 'invalid' }); continue; }
+      const path = expand(ws.localPath);
+      // A path that is only rooted (e.g. a POSIX path on Windows) would be
+      // resolved against the process drive; refuse instead of creating it.
+      if (!path || !fullyQualifiedWorkspacePath(path)) {
+        results.push({ name: ws.name, path, status: 'invalid' });
+        continue;
+      }
       if (existsSync(path)) {
         results.push({ name: ws.name, path, status: 'exists' });
         continue;
@@ -478,57 +594,272 @@ class SessionRelayService extends Service {
         results.push({ name: ws.name, path, status: 'failed', error: String(e.message || e) });
       }
     }
-    // Workspaces referenced by synced sessions but not configured:
-    for (const w of listWorkspaceDirs()) {
-      if (!existsSync(w.absPath)) {
+    return results;
+  }
+
+  /**
+   * One-time, idempotent migration of the shared folder from the old layout,
+   * where each machine stored its sessions under its own path spelling, to
+   * the relay layout: sessions of a bucket recorded as a mapped local path are
+   * moved into that mapping's relay folder.
+   */
+  async migrateSharedWorkspaces(target, mappings) {
+    const root = join(target, 'sessions');
+    if (!existsSync(root)) return [];
+    const results = [];
+    for (const group of (await workspaceGroups(root)).values()) {
+      if (group.path === '') continue;
+      const mapping = mappings.find((m) => sameWorkspacePath(m.localPath, group.path));
+      if (mapping === undefined) continue;
+      if (group.bucket.toLowerCase() === mapping.name.toLowerCase()) continue;
+      for (const session of group.sessions) {
         try {
-          mkdirSync(w.absPath, { recursive: true });
-          results.push({ name: basename(w.absPath), path: w.absPath, status: 'created-unconfigured' });
-        } catch { /* ignore */ }
+          const destDir = join(root, mapping.name, session.dirName);
+          // The header keeps its own spelling; each machine rewrites on pull.
+          const status = await relocateSession(session.dir, destDir);
+          results.push({ id: session.id, from: group.path, to: mapping.name, status });
+        } catch (error) {
+          results.push({ id: session.id, from: group.path, to: mapping.name, status: 'failed', error: messageOf(error) });
+        }
+      }
+      try {
+        if (readdirSync(join(root, group.bucket)).length === 0) rmSync(join(root, group.bucket), { recursive: true, force: true });
+      } catch { /* the bucket may already be gone */ }
+    }
+    return results;
+  }
+
+  /** Path of the shared sync manifest. */
+  manifestFile(target) {
+    return join(target, '.relay-manifest.json');
+  }
+
+  /** Read the shared manifest; a missing or damaged file reads as an empty one. */
+  readManifest(target) {
+    try {
+      const value = JSON.parse(readFileSync(this.manifestFile(target), 'utf8'));
+      if (value !== null && typeof value === 'object' && value.sessions !== null && typeof value.sessions === 'object') {
+        return { version: 1, ...value, sessions: value.sessions };
+      }
+    } catch { /* first run or a damaged file */ }
+    return { version: 1, sessions: {} };
+  }
+
+  /**
+   * Merge this run's per-session results into the shared manifest. Entries are
+   * kept per session id with the newest `at` winning, so both machines can
+   * write it without erasing each other's history.
+   */
+  async recordManifest(target, rows, direction) {
+    if (!existsSync(target)) return;
+    const manifest = this.readManifest(target);
+    const at = new Date().toISOString();
+    for (const row of rows) {
+      if (row.status === 'running-skipped' || row.status === 'failed') continue;
+      const previous = manifest.sessions[row.id];
+      if (previous && typeof previous.at === 'string' && previous.at > at) continue;
+      manifest.sessions[row.id] = {
+        ...previous,
+        folder: row.folder,
+        localPath: row.localPath,
+        status: row.status,
+        lastSync: direction,
+        at,
+      };
+    }
+    manifest.updatedAt = at;
+    manifest[direction === 'push' ? 'lastPush' : 'lastPull'] = at;
+    writeFileSync(this.manifestFile(target), `${JSON.stringify(manifest, null, 2)}\n`);
+  }
+
+  /**
+   * Remove shared sessions that this machine pulled before and no longer has
+   * locally. Only ids the manifest recorded for a mapped local workspace are
+   * candidates, so a session another machine created and this one never
+   * pulled is never touched. Removed sessions go to `.relay-trash` instead of
+   * being deleted. With `dryRun` nothing moves and only the candidates return.
+   */
+  async cleanup({ dryRun = false } = {}) {
+    const target = this.requireTarget();
+    const mappings = workspaceMappings(this.readConfig());
+    const manifest = this.readManifest(target);
+    const candidates = [];
+    for (const mapping of mappings) {
+      const sharedRoot = relayWorkspaceDir(target, mapping);
+      if (!existsSync(sharedRoot)) continue;
+      for (const entry of readdirSync(sharedRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const record = manifest.sessions[entry.name];
+        if (record === undefined || typeof record.localPath !== 'string') continue;
+        if (!sameWorkspacePath(record.localPath, mapping.localPath)) continue;
+        if (existsSync(join(sessionsRoot(), projectKey(mapping.localPath), entry.name))) continue;
+        candidates.push({ id: entry.name, source: join(sharedRoot, entry.name), folder: mapping.name });
+      }
+    }
+    if (dryRun || candidates.length === 0) {
+      return { dryRun, candidates: candidates.map((row) => row.id), removed: [], trashDir: null };
+    }
+    const trash = join(target, '.relay-trash', new Date().toISOString().replace(/[:.]/g, '-'));
+    const removed = [];
+    for (const row of candidates) {
+      try {
+        const dest = join(trash, row.folder, row.id);
+        mkdirSync(dirname(dest), { recursive: true });
+        renameSync(row.source, dest);
+        removed.push(row.id);
+      } catch { /* the returned lists report what moved */ }
+    }
+    return { dryRun: false, candidates: candidates.map((row) => row.id), removed, trashDir: removed.length > 0 ? trash : null };
+  }
+
+  /**
+   * Attach synced sessions to the workspace that owns their local path, so
+   * they appear in the sidebar without waiting for a one-time history
+   * bootstrap that already ran on this machine.
+   */
+  async attachSessions(rows) {
+    const wanted = rows.filter((row) => row.localPath !== undefined
+      && (row.status === 'copied' || row.status === 'overwritten' || row.status === 'unchanged'));
+    if (wanted.length === 0) return [];
+    const registry = this.ctx.get('workspaceRegistry');
+    if (registry === undefined) {
+      return wanted.map((row) => ({ id: row.id, workspace: row.localPath, status: 'registry-unavailable' }));
+    }
+    const ids = new Set(wanted.map((row) => row.id));
+    const headers = [];
+    const persistence = this.ctx.get('sessionPersistence');
+    if (persistence !== undefined && typeof persistence.list === 'function') {
+      try {
+        for (const snapshot of await persistence.list()) {
+          if (snapshot && snapshot.header && ids.has(snapshot.header.id)) headers.push(snapshot.header);
+        }
+      } catch { /* per-session attach reports the failure below */ }
+    }
+    // The registry memoizes headers from startup; refresh the synced ids so
+    // attachSession validates the rewritten cwd instead of the old one.
+    if (headers.length > 0 && typeof registry.indexHeaders === 'function') {
+      try { await registry.indexHeaders(headers); } catch { /* attach reports it */ }
+    }
+    const results = [];
+    for (const row of wanted) {
+      try {
+        let entity = await registry.resolveByPath(row.localPath);
+        if (entity === undefined) entity = await registry.create(row.localPath);
+        await entity.attachSession(row.id);
+        results.push({ id: row.id, workspace: row.localPath, status: 'attached' });
+      } catch (error) {
+        results.push({ id: row.id, workspace: row.localPath, status: 'attach-failed', error: messageOf(error) });
       }
     }
     return results;
   }
 
-  // Pull: shared folder -> local sessions, then bootstrap workspaces.
+  /**
+   * Pull: shared folder -> this machine's mapped workspaces.
+   *
+   * Only the relay folders of mapped workspaces are read, and local sessions
+   * the relay does not know are never deleted. Each copied session gets this
+   * machine's workspace path in its header. A conflicting local copy is
+   * overwritten: pull wins. Synced sessions are attached to their workspace.
+   */
   async pull() {
     const target = this.requireTarget();
-    const localBefore = listWorkspaceDirs().map((w) => w.dirName);
-    const [s, a] = await Promise.all([
-      mirror(join(target, 'sessions'), join(dshHome(), 'sessions')),
-      mirror(join(target, 'attachments'), join(dshHome(), 'attachments')),
-    ]);
-    this.sessionsCache.at = 0;
+    const mappings = workspaceMappings(this.readConfig());
+    if (mappings.length === 0) {
+      throw new Error('尚未配置可用的工作区映射：请为接力工作区选择本机工作区目录。');
+    }
     const boot = await this.bootstrapWorkspaces();
-    const localAfter = listWorkspaceDirs();
-    const added = localAfter.filter((w) => !localBefore.includes(w.dirName)).map((w) => decodeWorkspace(w.dirName));
+    // Attachments are content-addressed, so they are merged, never deleted.
+    const attachments = mergeDirectory(join(target, 'attachments'), join(dshHome(), 'attachments'));
+    const migrated = await this.migrateSharedWorkspaces(target, mappings);
+    const workspaces = [];
+    const sessions = [];
+    for (const mapping of mappings) {
+      const summary = {
+        name: mapping.name, localPath: mapping.localPath,
+        copied: 0, overwritten: 0, unchanged: 0, skippedRunning: 0, failed: 0,
+      };
+      if (!existsSync(mapping.localPath)) {
+        workspaces.push({ ...summary, status: 'local-missing' });
+        continue;
+      }
+      const folder = relayWorkspaceDir(target, mapping);
+      if (!existsSync(folder)) {
+        workspaces.push({ ...summary, status: 'no-shared-sessions' });
+        continue;
+      }
+      for (const entry of readdirSync(folder, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const sourceDir = join(folder, entry.name);
+        // The stored header is the authority on the session id spelling.
+        const header = await readSessionHeader(sourceDir);
+        const id = header === null ? entry.name : header.id;
+        if (this.isLive(id)) {
+          summary.skippedRunning += 1;
+          sessions.push({ id, folder: mapping.name, localPath: mapping.localPath, status: 'running-skipped' });
+          continue;
+        }
+        const destDir = join(sessionsRoot(), projectKey(mapping.localPath), entry.name);
+        try {
+          const outcome = await syncSessionCopy(sourceDir, destDir, mapping.localPath, { overwrite: true });
+          summary[outcome] += 1;
+          sessions.push({ id, folder: mapping.name, localPath: mapping.localPath, status: outcome });
+        } catch (error) {
+          summary.failed += 1;
+          sessions.push({
+            id, folder: mapping.name, localPath: mapping.localPath,
+            status: 'failed', error: messageOf(error),
+          });
+        }
+      }
+      workspaces.push({ ...summary, status: 'ok' });
+    }
+    const attached = await this.attachSessions(sessions);
+    await this.recordManifest(target, sessions, 'pull');
+    this.sessionsCache.at = 0;
     return {
-      targetDir: target,
-      mode: s === 'node-fallback' && a === 'node-fallback' ? 'node-fallback' : 'rsync',
-      workspacesBootstrapped: boot,
-      sessionsNowAvailable: added.map((p) => ({ workspace: p, sessions: countSessions(p) })),
-      localWorkspaces: localAfter.length,
+      targetDir: target, attachments, migrated, workspaces, sessions,
+      sessionsAttached: attached,
+      localWorkspaces: (await workspaceGroups(sessionsRoot())).size,
     };
   }
 
-  status() {
+  async status() {
     const target = this.targetDir();
-    const shared = listWorkspaceDirsIn(join(target, 'sessions'));
-    const mapped = new Set();
-    for (const ws of this.readConfig().workspaces) {
-      try { mapped.add(expand(ws.path)); } catch { /* ignore malformed entries */ }
-    }
+    const config = this.readConfig();
+    const mappings = workspaceMappings(config);
+    const local = await workspaceGroups(sessionsRoot());
+    const folders = relayFolders(join(target, 'sessions'));
+    // A local workspace is accounted when a mapping names its path.
+    const isMapped = (path) => mappings.some((m) => sameWorkspacePath(m.localPath, path));
     return {
       targetDir: target,
-      configured: this.readConfig().targetDir.trim() !== '',
+      configured: config.targetDir.trim() !== '',
       sharedExists: existsSync(join(target, 'sessions')),
-      sharedSessionDirs: shared,
-      localWorkspaces: listWorkspaceDirs().map((w) => ({
-        path: w.absPath, sessions: countSessions(w.absPath), mapped: mapped.has(w.absPath),
+      sharedSessionDirs: folders.map((folder) => ({
+        dirName: folder.name,
+        absPath: join(target, 'sessions', folder.name),
+        sessions: folder.sessions,
       })),
-      configuredWorkspaces: this.readConfig().workspaces.map((ws) => ({
-        name: ws.name, path: ws.path, exists: existsSync(expand(ws.path)), repo: !!ws.repo,
+      localWorkspaces: [...local.values()]
+        .filter((group) => group.path !== '')
+        .map((group) => ({ path: group.path, sessions: group.sessions.length, mapped: isMapped(group.path) })),
+      configuredWorkspaces: config.workspaces.map((ws) => ({
+        name: ws.name, localPath: ws.localPath,
+        exists: existsSync(expand(ws.localPath)), repo: !!ws.repo,
       })),
+      relayFolders: folders,
+      mappings: mappings.map((m) => {
+        const localGroup = findGroup(local, m.localPath);
+        const folder = folders.find((entry) => entry.name.toLowerCase() === m.name.toLowerCase());
+        return {
+          name: m.name,
+          localPath: m.localPath,
+          localExists: existsSync(m.localPath),
+          localSessions: localGroup === undefined ? 0 : localGroup.sessions.length,
+          sharedSessions: folder === undefined ? 0 : folder.sessions,
+        };
+      }),
     };
   }
 
@@ -538,14 +869,14 @@ class SessionRelayService extends Service {
    * projection cache and ordered by last activity. Cached for a few seconds so
    * opening the panel is cheap; push/pull drop the cache.
    */
-  sessions() {
+  async sessions() {
     const now = Date.now();
     if (this.sessionsCache.value !== null && now - this.sessionsCache.at < 15000) {
       return this.sessionsCache.value;
     }
     const target = this.targetDir();
-    const local = indexSessionDirs(join(dshHome(), 'sessions'));
-    const shared = indexSessionDirs(join(target, 'sessions'));
+    const local = await indexSessionDirs(join(dshHome(), 'sessions'));
+    const shared = await indexSessionDirs(join(target, 'sessions'));
     const titles = projcacheTitles();
     const archived = this.archivedSessionIds();
     const feed = this.feedSessions();
@@ -557,6 +888,16 @@ class SessionRelayService extends Service {
       const extra = titles.has(id) ? null : projcacheEntry(id);
       const feedItem = feed ? feed.get(id) : undefined;
       const mtime = localEntry ? localEntry.mtime : (sharedEntry ? sharedEntry.mtime : 0);
+      // The two sides deliberately differ in the header cwd, so a size/mtime
+      // comparison would always report a pending push. Compare the content
+      // instead whenever both copies exist.
+      let sync = compareSync(localEntry, sharedEntry);
+      if (localEntry !== null && sharedEntry !== null) {
+        const [a, b] = await Promise.all([
+          sessionFingerprint(localEntry.path), sessionFingerprint(sharedEntry.path),
+        ]);
+        if (a !== null && b !== null && a.headerKey === b.headerKey && a.bodyHash === b.bodyHash) sync = 'synced';
+      }
       rows.push({
         id,
         ...(titles.get(id) ?? extra?.title) !== undefined ? { title: titles.get(id) ?? extra.title } : {},
@@ -566,7 +907,7 @@ class SessionRelayService extends Service {
         sizeBytes: localEntry ? localEntry.size : (sharedEntry ? sharedEntry.size : undefined),
         running: feedItem?.running === true,
         archived: archived.has(id),
-        sync: compareSync(localEntry, sharedEntry),
+        sync,
         local: localEntry ? { size: localEntry.size, mtime: Math.round(localEntry.mtime) } : null,
         shared: sharedEntry ? { size: sharedEntry.size, mtime: Math.round(sharedEntry.mtime) } : null,
       });
