@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session relay",
-    "description": "Relay session history and attachments between machines through a shared folder, and create missing workspaces on first pull."
+    "description": "Relay session history between machines through a shared folder: an index file maps workspaces, and push/pull replace whole directories with a backup."
   }
 }

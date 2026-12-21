@@ -1,8 +1,8 @@
-// Host-level relay test: a real Cordis context, a temporary DSH home and
-// shared folder, and a fake workspace registry. Exercises the workspace-folder
-// push, pull, migration, cleanup and config paths end to end.
+// Host-level relay test: a real Cordis context, a temporary DSH home and relay
+// folder, and a fake workspace registry. Exercises the index file, the machine
+// identity, whole-folder push/pull with backups, and the mapping paths.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -48,9 +48,10 @@ function relayFor(env, attached, config = {}) {
     async create(path) { return this.resolveByPath(path) },
     async indexHeaders() {},
   });
-  ctx.provide('sessionPersistence', { list: async () => [] });
   return new Relay(ctx, {
     targetDir: env.shared,
+    machineName: 'test-machine',
+    machineId: 'TESTMACH',
     workspaces: [{ name: 'casz', localPath: env.local, repo: '', branch: 'main' }],
     ...config,
   });
@@ -67,147 +68,227 @@ async function withHome(env, run) {
   }
 }
 
-test('push files sessions under the workspace-name folder, pull restores them locally', async () => {
+const localBucket = (env) => join(env.home, 'sessions', projectKey(env.local));
+const relayBucket = (env) => join(env.shared, 'sessions', 'casz');
+const indexFile = (env) => join(env.shared, 'relay-index.json');
+
+test('push copies the whole local bucket and creates the index on first use', async () => {
   const env = setup();
   try {
     await withHome(env, async () => {
-      writeLog(join(env.home, 'sessions', projectKey(env.local), 'session-a'), 'session-a', env.local);
-      writeLog(join(env.shared, 'sessions', 'casz', 'session-b'), 'session-b', '/Users/ray/projects/casz', '{"type":"message","seq":2}\n');
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      // A settings context is what lets the legacy mapping list be cleared
+      // once the index owns it; the panel is the only writer after that.
+      const updates = [];
+      relay.settingsCtx = {
+        async update(ns, patch) { updates.push({ ns, patch }) },
+        describe: () => [{ ns: 'session-relay', revision: 1 }],
+      };
 
+      const pushed = await relay.push();
+      assert.equal(pushed.ok, 1);
+      assert.equal(pushed.total, 1);
+      // The relay side is a whole-folder copy, not a per-session merge.
+      assert.equal((await readSessionHeader(join(relayBucket(env), 'session-a'))).cwd, env.local);
+
+      // The index was created from the folder contents and holds this machine.
+      const index = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(index.version, 1);
+      assert.deepEqual(index.workspaces.map((row) => row.folder), ['casz']);
+      assert.equal(index.workspaces[0].hosts.TESTMACH.localPath, env.local);
+
+      // The legacy mapping list is folded in once and then cleared.
+      assert.deepEqual(updates.at(-1).patch, { workspaces: [] });
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a second push backs up the relay side before replacing it', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      await relay.push();
+
+      writeLog(join(localBucket(env), 'session-b'), 'session-b', env.local, '{"type":"message","seq":2}\n');
+      const pushed = await relay.push();
+      assert.equal(pushed.ok, 1);
+      assert.notEqual(pushed.results[0].backup, '');
+      // The backup holds the previous relay copy, the relay folder holds both.
+      assert.equal(existsSync(join(pushed.results[0].backup, 'session-a')), true);
+      assert.equal(existsSync(join(pushed.results[0].backup, 'session-b')), false);
+      assert.equal(existsSync(join(relayBucket(env), 'session-b')), true);
+      assert.match(pushed.results[0].backup, /TESTMACH_PUSH_\d{8}-\d{6}$/);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('pull backs up the local side, replaces it and rewrites every header', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-local'), 'session-local', env.local);
+      writeLog(join(relayBucket(env), 'session-a'), 'session-a', '/Users/ray/projects/casz');
+      writeLog(join(relayBucket(env), 'session-b'), 'session-b', '/Users/ray/projects/casz');
       const attached = [];
       const relay = relayFor(env, attached);
 
-      const pushed = await relay.push();
-      assert.equal(pushed.workspaces[0].status, 'ok');
-      assert.equal(pushed.workspaces[0].copied, 1);
-      // The folder is named after the workspace and holds the session as-is.
-      const sharedA = await readSessionHeader(join(env.shared, 'sessions', 'casz', 'session-a'));
-      assert.equal(sharedA.cwd, env.local);
-
-      // Nothing changed: no second copy.
-      const again = await relay.push();
-      assert.equal(again.sessions.find((row) => row.id === 'session-a').status, 'unchanged');
-
       const pulled = await relay.pull();
-      assert.equal(pulled.workspaces[0].status, 'ok');
-      // A per-session failure is reported in the row, never silently skipped.
-      assert.deepEqual(pulled.sessions.filter((row) => row.status === 'failed'), []);
-      // Pull rewrites the header to this machine's workspace.
-      assert.equal((await readSessionHeader(join(env.home, 'sessions', projectKey(env.local), 'session-b'))).cwd, env.local);
+      assert.equal(pulled.ok, 1);
+      // The local side was backed up before it was replaced.
+      assert.equal(existsSync(join(pulled.results[0].backup, 'session-local')), true);
+      // The relay copy wins wholesale: the local-only session is gone.
+      assert.equal(existsSync(join(localBucket(env), 'session-local')), false);
+      assert.equal((await readSessionHeader(join(localBucket(env), 'session-a'))).cwd, env.local);
+      assert.equal((await readSessionHeader(join(localBucket(env), 'session-b'))).cwd, env.local);
       assert.deepEqual(attached.map((row) => row.id).sort(), ['session-a', 'session-b']);
       assert.equal(attached.every((row) => row.path === env.local), true);
-
-      // The manifest recorded both sessions for this machine.
-      const manifest = JSON.parse((await import('node:fs')).readFileSync(join(env.shared, '.relay-manifest.json'), 'utf8'));
-      assert.equal(manifest.sessions['session-a'].localPath, env.local);
-      assert.equal(manifest.sessions['session-b'].folder, 'casz');
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });
   }
 });
 
-test('push migrates a shared bucket stored under the local spelling into the workspace folder', async () => {
+test('pull refuses a workspace that has a live session', async () => {
   const env = setup();
   try {
     await withHome(env, async () => {
-      writeLog(join(env.shared, 'sessions', projectKey(env.local), 'session-c'), 'session-c', env.local);
-      const relay = relayFor(env, []);
-      const value = await relay.push();
-      assert.equal(value.migrated.length, 1);
-      assert.equal(value.migrated[0].status, 'moved', JSON.stringify(value.migrated[0]));
-      assert.equal((await readSessionHeader(join(env.shared, 'sessions', 'casz', 'session-c'))).cwd, env.local);
-      assert.equal(existsSync(join(env.shared, 'sessions', projectKey(env.local))), false);
-    });
-  } finally {
-    rmSync(env.root, { recursive: true, force: true });
-  }
-});
-
-test('cleanup only moves shared sessions the manifest knows and this machine lost', async () => {
-  const env = setup();
-  try {
-    await withHome(env, async () => {
-      const localB = join(env.home, 'sessions', projectKey(env.local), 'session-b');
-      writeLog(join(env.home, 'sessions', projectKey(env.local), 'session-a'), 'session-a', env.local);
-      writeLog(localB, 'session-b', env.local);
-      const relay = relayFor(env, []);
-      await relay.push();
-      await relay.pull();
-      rmSync(localB, { recursive: true, force: true });
-
-      const dry = await relay.cleanup({ dryRun: true });
-      assert.deepEqual(dry.candidates, ['session-b']);
-      assert.equal(existsSync(join(env.shared, 'sessions', 'casz', 'session-b')), true);
-
-      const done = await relay.cleanup({});
-      assert.deepEqual(done.removed, ['session-b']);
-      assert.equal(existsSync(join(env.shared, 'sessions', 'casz', 'session-b')), false);
-      assert.equal(existsSync(join(done.trashDir, 'casz', 'session-b')), true);
-      // A session this machine still has is never a candidate.
-      assert.equal(existsSync(join(env.shared, 'sessions', 'casz', 'session-a')), true);
-    });
-  } finally {
-    rmSync(env.root, { recursive: true, force: true });
-  }
-});
-
-test('pull never deletes a local session the relay does not know', async () => {
-  const env = setup();
-  try {
-    await withHome(env, async () => {
-      const localOnly = join(env.home, 'sessions', projectKey(env.local), 'session-local-only');
-      writeLog(localOnly, 'session-local-only', env.local);
-      const relay = relayFor(env, []);
-      await relay.pull();
-      assert.equal(existsSync(localOnly), true);
-    });
-  } finally {
-    rmSync(env.root, { recursive: true, force: true });
-  }
-});
-
-test('saving a different relay folder clears every mapping', async () => {
-  const env = setup();
-  try {
-    const ctx = new Context();
-    const updates = [];
-    const sub = {
-      settings: {
-        async update(ns, patch) { updates.push({ ns, patch }) },
-        describe: () => [{ ns: 'session-relay', revision: 3 }],
-      },
-    };
-    const relay = new Relay(ctx, {
-      targetDir: env.shared,
-      workspaces: [{ name: 'casz', localPath: env.local, repo: '', branch: 'main' }],
-    });
-
-    await relay.writeConfig(sub, {
-      patch: { targetDir: join(env.root, 'other'), workspaces: [{ name: 'casz', localPath: env.local }] },
-      expectedRevision: 3,
-    });
-    assert.deepEqual(updates[0].patch.workspaces, []);
-
-    // The same folder in another spelling keeps the mappings.
-    await relay.writeConfig(sub, { patch: { targetDir: `${env.shared}\\` } });
-    assert.equal('workspaces' in updates[1].patch, false);
-  } finally {
-    rmSync(env.root, { recursive: true, force: true });
-  }
-});
-
-test('a relay target that does not exist is refused instead of resolved against the drive', async () => {
-  const env = setup();
-  try {
-    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-running'), 'session-running', env.local);
+      writeLog(join(relayBucket(env), 'session-a'), 'session-a', '/Users/ray/projects/casz');
       const ctx = new Context();
+      ctx.provide('sessions', { get: (id) => (id === 'session-running' ? { id } : undefined) });
       const relay = new Relay(ctx, {
-        targetDir: '/Users/ray/Syncthing/DshSessionSync',
-        workspaces: [{ name: 'casz', localPath: env.local, repo: '', branch: 'main' }],
+        targetDir: env.shared, machineId: 'TESTMACH', machineName: 'test',
+        workspaces: [{ name: 'casz', localPath: env.local }],
       });
-      await assert.rejects(() => relay.push(), /不是完全限定路径/);
-      await assert.rejects(() => relay.pull(), /不是完全限定路径/);
+
+      const pulled = await relay.pull();
+      assert.equal(pulled.ok, 0);
+      assert.equal(pulled.failed, 1);
+      assert.match(pulled.results[0].error, /正在运行/);
+      // Nothing was touched.
+      assert.equal(existsSync(join(localBucket(env), 'session-running')), true);
+      assert.equal(existsSync(join(localBucket(env), 'session-a')), false);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('the index is built from the folders already in the relay folder', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      mkdirSync(join(env.shared, 'sessions', 'alpha'), { recursive: true });
+      mkdirSync(join(env.shared, 'sessions', 'beta'), { recursive: true });
+      const relay = relayFor(env, [], { workspaces: [] });
+      const value = await relay.workspaces();
+      assert.deepEqual(value.rows.map((row) => row.folder), ['alpha', 'beta']);
+      assert.equal(value.rows.every((row) => row.mapped === false), true);
+      assert.equal(value.indexPath, indexFile(env));
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('adding and removing a mapping rewrites the index', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const relay = relayFor(env, [], { workspaces: [] });
+      await relay.addWorkspace({ folder: 'casz', localPath: env.local });
+      let value = await relay.workspaces();
+      assert.equal(value.rows[0].mapped, true);
+      assert.equal(value.rows[0].localPath, env.local);
+
+      await relay.removeWorkspace({ folder: 'casz' });
+      value = await relay.workspaces();
+      // No machine maps it any more, so the folder leaves the index.
+      assert.deepEqual(value.rows, []);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('backups are listed newest first and pruned to the newest ten', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      for (let index = 0; index < 12; index += 1) {
+        writeLog(join(localBucket(env), `session-${index}`), `session-${index}`, env.local);
+        await relay.push();
+      }
+      const value = await relay.backups();
+      const backups = value.groups[0].backups;
+      assert.equal(backups.length, 10);
+      // Newest first, so the first entry is the most recent push.
+      assert.ok(backups[0].at >= backups[backups.length - 1].at);
+      assert.match(backups[0].name, /TESTMACH_PUSH_/);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('two machines sharing one relay folder exchange a workspace', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relayA = relayFor(env, [], { machineId: 'MACHINEA' });
+      assert.equal((await relayA.push()).ok, 1);
+
+      // Machine B: its own DSH home and its own spelling of the same workspace.
+      const homeB = join(env.root, 'home-b');
+      const localB = join(env.root, 'local-b', 'casz');
+      mkdirSync(homeB, { recursive: true });
+      mkdirSync(localB, { recursive: true });
+      const previous = process.env.DSH_HOME;
+      process.env.DSH_HOME = homeB;
+      try {
+        const ctx = new Context();
+        ctx.provide('sessions', { get: () => undefined });
+        const relayB = new Relay(ctx, {
+          targetDir: env.shared,
+          machineId: 'MACHINEB',
+          machineName: 'home',
+          workspaces: [{ name: 'casz', localPath: localB }],
+        });
+        const pulled = await relayB.pull();
+        assert.equal(pulled.ok, 1);
+        assert.equal(
+          (await readSessionHeader(join(homeB, 'sessions', projectKey(localB), 'session-a'))).cwd,
+          localB,
+        );
+        // Both machines now own a slot in the same index entry.
+        const index = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+        assert.deepEqual(Object.keys(index.workspaces[0].hosts).sort(), ['MACHINEA', 'MACHINEB']);
+      } finally {
+        process.env.DSH_HOME = previous;
+      }
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a relay target that does not exist is refused', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const relay = relayFor(env, [], { targetDir: join(env.root, 'missing') });
+      await assert.rejects(() => relay.push(), /接力文件夹不存在/);
+      await assert.rejects(() => relay.pull(), /接力文件夹不存在/);
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });
