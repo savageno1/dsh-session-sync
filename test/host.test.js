@@ -696,3 +696,76 @@ test('renaming to the same name changes nothing', async () => {
     rmSync(env.root, { recursive: true, force: true });
   }
 });
+
+test('a folder note is stored on the folder and survives a rename', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      await relay.push();
+
+      const saved = await relay.setWorkspaceNote({ folder: 'casz', note: '主项目 · 前端' });
+      assert.deepEqual(saved, { folder: 'casz', note: '主项目 · 前端' });
+
+      const stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(stored.workspaces[0].note, '主项目 · 前端');
+      // Every machine that maps the folder reads the same note from the folder.
+      const workspaces = await relay.workspaces();
+      assert.equal(workspaces.rows[0].note, '主项目 · 前端');
+
+      await relay.renameWorkspace({ folder: 'casz', next: 'casz-renamed' });
+      const after = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(after.workspaces[0].folder, 'casz-renamed');
+      assert.equal(after.workspaces[0].note, '主项目 · 前端');
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('an empty note clears the description, and re-mapping keeps it', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      await relay.push();
+      await relay.setWorkspaceNote({ folder: 'casz', note: '主项目' });
+
+      // Adding the same mapping again without a note must not wipe it.
+      await relay.addWorkspace({ folder: 'casz', localPath: env.sessionDir, projectPath: env.local });
+      let stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(stored.workspaces[0].note, '主项目');
+
+      await relay.setWorkspaceNote({ folder: 'casz', note: '   ' });
+      stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal('note' in stored.workspaces[0], false);
+      const workspaces = await relay.workspaces();
+      assert.equal(workspaces.rows[0].note, '');
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a note is refused for an unknown folder and when it is too long', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      await relay.push();
+
+      await assert.rejects(() => relay.setWorkspaceNote({ folder: 'missing', note: 'x' }), /没有这个目录/);
+      await assert.rejects(
+        () => relay.setWorkspaceNote({ folder: 'casz', note: 'x'.repeat(201) }),
+        /不能超过 200 个字符/);
+      // The refusal changed nothing.
+      const stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal('note' in stored.workspaces[0], false);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});

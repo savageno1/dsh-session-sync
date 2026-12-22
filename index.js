@@ -53,6 +53,8 @@ const INDEX_VERSION = 1;
 const SESSIONS_DIR = 'sessions';
 const BACKUP_DIR = '.backup';
 const BACKUP_KEEP = 10;
+// Long enough for a sentence, short enough to stay on one line in a card.
+const NOTE_LIMIT = 200;
 
 function dshHome() {
   return process.env.DSH_HOME || join(homedir(), '.dsh');
@@ -492,6 +494,9 @@ class SessionRelayService extends Service {
       const relayPath = join(target, SESSIONS_DIR, row.folder);
       return {
         folder: row.folder,
+        // A free-text description of the relay folder, shared by every machine
+        // that maps it: "主项目 · 前端" is easier to scan than a bucket name.
+        note: typeof row.note === 'string' ? row.note : '',
         localPath,
         projectPath: host && typeof host.projectPath === 'string' ? host.projectPath : '',
         relayPath,
@@ -529,7 +534,8 @@ class SessionRelayService extends Service {
       .filter((name) => !mappedFolders.has(name))
       .map((name) => {
         const path = join(relayRoot, name);
-        return { folder: name, path, ...directoryStats(path) };
+        // Carry the folder note over so pull-and-map can keep it.
+        return { folder: name, note: this.folderNote(index, name), path, ...directoryStats(path) };
       });
     return {
       targetDir: target, machineId, machineName: config.machineName,
@@ -659,6 +665,10 @@ class SessionRelayService extends Service {
     try { folder = safeFolderName(String(input?.folder ?? '')); } catch { folder = ''; }
     const localPath = expand(String(input?.localPath ?? '')).trim();
     const projectPath = expand(String(input?.projectPath ?? '')).trim();
+    // Optional: a description typed while creating the mapping. An empty value
+    // leaves an existing note alone so a re-map never wipes it; clearing is the
+    // note endpoint's job.
+    const note = typeof input?.note === 'string' ? input.note.trim().slice(0, NOTE_LIMIT) : '';
     if (folder === '') throw new Error('工作区目录名称无效。');
     if (localPath === '') throw new Error('本机工作区路径无效。');
     if (!isAbsolute(localPath)) throw new Error('本机工作区路径必须是绝对路径。');
@@ -694,8 +704,33 @@ class SessionRelayService extends Service {
       ...(resolvedProjectPath === '' ? {} : { projectPath: resolvedProjectPath }),
       updatedAt: now,
     };
+    if (note !== '') row.note = note;
     await this.writeIndex(config.targetDir, index);
-    return { folder, localPath, projectPath: resolvedProjectPath, relayPath: join(config.targetDir, SESSIONS_DIR, folder) };
+    return { folder, localPath, projectPath: resolvedProjectPath, note: row.note ?? '', relayPath: join(config.targetDir, SESSIONS_DIR, folder) };
+  }
+
+  /**
+   * Set or clear the description of a relay folder. The note lives on the
+   * folder, not on a machine's slot, so it stays visible from every machine
+   * that maps the same folder.
+   * @param {{ folder: string, note: string }} input
+   */
+  async setWorkspaceNote(input) {
+    let folder = '';
+    try { folder = safeFolderName(String(input?.folder ?? '')); } catch { folder = ''; }
+    const note = typeof input?.note === 'string' ? input.note.trim() : '';
+    if (folder === '') throw new Error('工作区目录名称无效。');
+    if (note.length > NOTE_LIMIT) throw new Error(`目录说明不能超过 ${NOTE_LIMIT} 个字符。`);
+    const config = await this.identity();
+    if (config.targetDir === '') throw new Error('还没有设定接力文件夹。');
+    const { index } = await this.readWorkspaces();
+    if (index === null) throw new Error('接力索引不可用。');
+    const row = index.workspaces.find((item) => item.folder === folder);
+    if (row === undefined) throw new Error('接力索引里没有这个目录。');
+    if (note === '') delete row.note;
+    else row.note = note;
+    await this.writeIndex(config.targetDir, index);
+    return { folder, note };
   }
 
   /**
@@ -795,6 +830,12 @@ class SessionRelayService extends Service {
         .filter((entry) => entry.isDirectory())
         .map((entry) => entry.name);
     } catch { return []; }
+  }
+
+  /** The description stored on a folder, or an empty string. */
+  folderNote(index, folder) {
+    const row = index === null ? undefined : index.workspaces.find((item) => item.folder === folder);
+    return row !== undefined && typeof row.note === 'string' ? row.note : '';
   }
 
   /** Whether the Host currently holds this Session live (open in a client, running, ...). */
@@ -1140,6 +1181,7 @@ class SessionRelayService extends Service {
         { path: `${API_ROOT}/workspaces/local`, operation: async () => this.localWorkspaces() },
         { path: `${API_ROOT}/workspaces/add`, operation: async (input) => this.addWorkspace(input) },
         { path: `${API_ROOT}/workspaces/rename`, operation: async (input) => this.renameWorkspace(input) },
+        { path: `${API_ROOT}/workspaces/note`, operation: async (input) => this.setWorkspaceNote(input) },
         { path: `${API_ROOT}/workspaces/remove`, operation: async (input) => this.removeWorkspace(input) },
         { path: `${API_ROOT}/push`, operation: async (input) => this.push(input) },
         { path: `${API_ROOT}/pull`, operation: async (input) => this.pull(input) },

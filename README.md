@@ -81,6 +81,10 @@ plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync
   `relay-index.json` 里的 `folder` 同步更新；本机会话目录与映射关系不变。
   改名后其他机器下次同步即可读到新名称。重名或改名到已存在的目录会被拒绝，中途失败会把目录挪回原名。
 
+- **目录说明**：每个接力目录可以写一句说明（如「主项目 · 前端」），显示在映射卡片上「目录说明」一行。
+  说明记在索引的目录条目上（`relay-index.json` 里该目录的 `note`），因此所有映射同一目录的机器看到的都一样；
+  改名不会弄丢它，重新添加映射也不会覆盖它。卡片上的「添加说明 / 编辑」可以改，「清除」会删掉这条说明。
+
 ## 用法
 
 - `session_relay_push`：本机 → 接力文件夹（下班前）
