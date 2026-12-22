@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-relay",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Relay DSH session history between machines via a synced folder: a relay index maps workspaces, and push/pull replace whole directories with a backup.",
   "private": true,
   "type": "module",

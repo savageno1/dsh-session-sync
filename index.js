@@ -144,8 +144,23 @@ class SessionRelayService extends Service {
 
   // ---- config ------------------------------------------------------------
 
+  /**
+   * The config object handed to the constructor is a snapshot. A volatile
+   * settings edit replaces the fiber's effective config instead of mutating the
+   * object the plugin was activated with, so reading the snapshot makes a save
+   * invisible to every later call. Read the live one, and keep the snapshot in
+   * step as a fallback for the moment before activation.
+   * @returns {object} the config in effect right now.
+   */
+  currentConfig() {
+    const fiber = this.ctx && this.ctx.fiber;
+    const effective = fiber ? fiber.effectiveConfig : undefined;
+    if (effective !== null && typeof effective === 'object') return effective;
+    return this.config;
+  }
+
   readConfig() {
-    const raw = plain(this.config) || {};
+    const raw = plain(this.currentConfig()) || {};
     return {
       targetDir: typeof raw.targetDir === 'string' ? raw.targetDir.trim() : '',
       machineName: typeof raw.machineName === 'string' ? raw.machineName.trim() : '',
@@ -165,7 +180,10 @@ class SessionRelayService extends Service {
     if (config.machineId === '') patch.machineId = generateMachineId();
     if (config.machineName === '') patch.machineName = hostname();
     if (Object.keys(patch).length === 0) return config;
-    try { await this.settingsCtx?.update('session-relay', patch); } catch { /* read-only fallback */ }
+    try {
+      await this.settingsCtx?.update('session-relay', patch);
+      this.config = { ...plain(this.currentConfig()), ...patch };
+    } catch { /* read-only fallback */ }
     return { ...config, ...patch };
   }
 
@@ -185,6 +203,8 @@ class SessionRelayService extends Service {
     if (typeof next.machineId === 'string') next.machineId = next.machineId.trim().toUpperCase();
     if (typeof next.targetDir === 'string') next.targetDir = next.targetDir.trim();
     await this.settingsCtx?.update('session-relay', next, input ? input.expectedRevision : undefined);
+    // Keep the fallback snapshot in step with what was just written.
+    this.config = { ...plain(this.currentConfig()), ...next };
     const descriptor = this.settingsCtx?.describe?.().find((row) => row.ns === 'session-relay');
     return { config: this.readConfig(), revision: descriptor ? descriptor.revision : 0 };
   }
@@ -324,7 +344,9 @@ class SessionRelayService extends Service {
         await this.writeIndex(config.targetDir, index).catch(() => {});
         // The legacy list has been folded in; drop it so the panel is the only
         // writer from here on.
-        await this.settingsCtx?.update('session-relay', { workspaces: [] }).catch(() => {});
+        await this.settingsCtx?.update('session-relay', { workspaces: [] }).catch((reason) => {
+          this.ctx?.logger?.warn?.(`session-relay: legacy workspace list could not be cleared: ${messageOf(reason)}`);
+        });
       }
     }
     return { index, created, error, machineId: config.machineId };

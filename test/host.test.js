@@ -342,6 +342,69 @@ test('the workspaces list reports the revision after its own writes', async () =
   }
 });
 
+test('a volatile settings update is visible to the next read', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const attached = [];
+      const ctx = new Context();
+      ctx.provide('sessions', { get: () => undefined, list: () => [] });
+      ctx.provide('workspaceRegistry', {
+        async resolveByPath(path) {
+          return { async attachSession(id) { attached.push({ path, id }) } };
+        },
+        async create(path) { return this.resolveByPath(path) },
+        async indexHeaders() {},
+      });
+      // Cordis hands the plugin a snapshot; a settings edit replaces the
+      // fiber's effective config instead of mutating that snapshot.
+      const relay = new Relay(ctx, { targetDir: '', machineName: '', machineId: '', workspaces: [] });
+      ctx.fiber._effectiveConfig = {
+        targetDir: env.shared, machineName: 'macos', machineId: 'MACHINEA', workspaces: [],
+      };
+      assert.equal(relay.readConfig().targetDir, env.shared);
+      const ws = await relay.workspaces();
+      assert.equal(ws.error, '');
+      assert.equal(ws.rows.length, 0);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a saved target directory is what the next read returns', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const ctx = new Context();
+      ctx.provide('sessions', { get: () => undefined, list: () => [] });
+      let revision = 1;
+      const relay = new Relay(ctx, {
+        targetDir: '', machineName: 'macos', machineId: 'MACHINEA', workspaces: [],
+      });
+      ctx.fiber._effectiveConfig = {
+        targetDir: '', machineName: 'macos', machineId: 'MACHINEA', workspaces: [],
+      };
+      // A settings write replaces the fiber's effective config, exactly as a
+      // real volatile update does.
+      relay.settingsCtx = {
+        async update(ns, patch) {
+          ctx.fiber._effectiveConfig = { ...ctx.fiber._effectiveConfig, ...patch };
+          revision += 1;
+        },
+        describe() { return [{ ns: 'session-relay', revision }] },
+      };
+      const saved = await relay.writeConfig({ patch: { targetDir: env.shared }, expectedRevision: revision });
+      assert.equal(saved.config.targetDir, env.shared);
+      const again = await relay.describeConfig();
+      assert.equal(again.config.targetDir, env.shared);
+      assert.equal(again.revision, revision);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
 test('a relay target that does not exist is refused', async () => {
   const env = setup();
   try {
