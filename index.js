@@ -18,7 +18,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { projectKey, readSessionHeader, rewriteSessionCwd } from './lib/relay.js';
 import {
   copyDirectory, directoryStats, listBackups, pruneBackups, replaceDirectory,
-  safeFolderName,
+  moveDirectory, safeFolderName,
 } from './lib/relay.js';
 
 const directoryName = (value) => {
@@ -167,8 +167,11 @@ class SessionRelayService extends Service {
     const live = this.descriptor();
     const source = live && live.value !== undefined && live.value !== null ? live.value : this.config;
     const raw = plain(source) || {};
+    // `~/…` is what the panel's placeholder shows and what a hand-written
+    // config uses, but every caller below compares against real paths, so the
+    // stored spelling is expanded once here.
     return {
-      targetDir: typeof raw.targetDir === 'string' ? raw.targetDir.trim() : '',
+      targetDir: typeof raw.targetDir === 'string' ? expand(raw.targetDir.trim()) : '',
       machineName: typeof raw.machineName === 'string' ? raw.machineName.trim() : '',
       machineId: typeof raw.machineId === 'string' ? raw.machineId.trim().toUpperCase() : '',
       workspaces: Array.isArray(raw.workspaces) ? plain(raw.workspaces) : [],
@@ -480,7 +483,7 @@ class SessionRelayService extends Service {
     if (index === null) {
       return {
         targetDir: target, machineId, machineName: config.machineName,
-        exists: false, created, error, indexPath: this.indexFile(target), revision, rows: [],
+        exists: false, writable: false, created, error, indexPath: this.indexFile(target), revision, rows: [],
       };
     }
     const rows = index.workspaces.map((row) => {
@@ -530,8 +533,122 @@ class SessionRelayService extends Service {
       });
     return {
       targetDir: target, machineId, machineName: config.machineName,
-      exists: true, created, error: '', indexPath: this.indexFile(target), revision, rows, localOnly, relayOnly,
+      exists: true, writable: this.isWritable(target), created, error: '', indexPath: this.indexFile(target),
+      revision, rows, localOnly, relayOnly,
     };
+  }
+
+  /** Whether a probe directory can be created in `dir` (a read-only sync client says no). */
+  isWritable(dir) {
+    if (typeof dir !== 'string' || dir === '' || !existsSync(dir)) return false;
+    const probe = join(dir, `.relay-write-test-${process.pid}`);
+    try {
+      mkdirSync(probe, { recursive: true });
+      rmSync(probe, { recursive: true, force: true });
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * Create the relay layout on demand: the folder itself, `sessions/`,
+   * `.backup/`, and `relay-index.json`. Folders already sitting under
+   * `sessions/` are folded into the index, so an index written by another
+   * machine (or by hand) is completed rather than replaced.
+   *
+   * Idempotent: running it again only reports what was already in place, so the
+   * panel can offer it as a plain "initialize" button without a confirm step.
+   * @returns {Promise<object>}
+   */
+  async initialize() {
+    const config = await this.identity();
+    if (config.targetDir === '') throw new Error('还没有设定接力文件夹。');
+    const target = expand(config.targetDir);
+    const created = [];
+    const ensure = (dir, label) => {
+      if (existsSync(dir)) return;
+      mkdirSync(dir, { recursive: true });
+      created.push(label);
+    };
+    ensure(target, '.');
+    ensure(this.sessionsRoot(target), SESSIONS_DIR);
+    ensure(join(target, BACKUP_DIR), BACKUP_DIR);
+    // `readWorkspaces` writes a default index built from the folders already on
+    // disk and folds in the legacy mapping list; the reconciliation below only
+    // adds folders it still never saw.
+    const { index, created: indexCreated, error } = await this.readWorkspaces();
+    if (index === null) throw new Error(error !== '' ? error : '接力索引不可用。');
+    const known = new Set(index.workspaces.map((row) => row.folder));
+    const added = [];
+    for (const folder of this.listFolders(target)) {
+      if (known.has(folder)) continue;
+      index.workspaces.push({ folder, createdAt: new Date().toISOString(), hosts: {} });
+      known.add(folder);
+      added.push(folder);
+    }
+    if (indexCreated || added.length > 0) await this.writeIndex(target, index);
+    const writable = this.isWritable(target);
+    return {
+      targetDir: target,
+      indexPath: this.indexFile(target),
+      created,
+      added,
+      folders: index.workspaces.length,
+      writable,
+      initialized: writable && existsSync(this.indexFile(target)),
+    };
+  }
+
+  /**
+   * Rename a workspace folder on the relay side: `sessions/<folder>` and
+   * `.backup/<folder>` move to the new name and the index entry follows, so
+   * every machine reads the new name after its next index pull. The local
+   * session directory is untouched — only the relay-side name changes.
+   */
+  async renameWorkspace(input) {
+    let folder = '';
+    let next = '';
+    try { folder = safeFolderName(String(input?.folder ?? '')); } catch { folder = ''; }
+    try { next = safeFolderName(String(input?.next ?? '')); } catch { next = ''; }
+    if (folder === '') throw new Error('工作区目录名称无效。');
+    if (next === '') throw new Error('新的接力目录名称无效。');
+    const config = await this.identity();
+    if (config.targetDir === '') throw new Error('还没有设定接力文件夹。');
+    if (folder === next) return { folder: next, from: folder, changed: false, moved: [], relayPath: this.relayBucket(config.targetDir, next) };
+    const { index } = await this.readWorkspaces();
+    if (index === null) throw new Error('接力索引不可用。');
+    const row = index.workspaces.find((item) => item.folder === folder);
+    if (row === undefined) throw new Error(`索引里没有这个工作区：${folder}`);
+    if (index.workspaces.some((item) => item.folder === next)) {
+      throw new Error(`索引里已经有这个名称：${next}`);
+    }
+    const from = this.relayBucket(config.targetDir, folder);
+    const to = this.relayBucket(config.targetDir, next);
+    if (existsSync(to)) throw new Error(`接力目录里已经有这个文件夹：${next}`);
+    const backupFrom = this.backupRoot(config.targetDir, folder);
+    const backupTo = this.backupRoot(config.targetDir, next);
+    const moved = [];
+    let sessionsMoved = false;
+    try {
+      if (existsSync(from)) {
+        await moveDirectory(from, to);
+        sessionsMoved = true;
+        moved.push(SESSIONS_DIR);
+      }
+      if (existsSync(backupFrom)) {
+        await moveDirectory(backupFrom, backupTo);
+        moved.push(BACKUP_DIR);
+      }
+    } catch (error) {
+      // Put the relay folder back when only part of the rename landed, so a
+      // failure never leaves the index pointing at a directory that is gone.
+      if (sessionsMoved && !existsSync(from)) {
+        try { await moveDirectory(to, from); } catch { /* report the original error */ }
+      }
+      throw error;
+    }
+    row.folder = next;
+    await this.writeIndex(config.targetDir, index);
+    return { folder: next, from: folder, changed: true, moved, relayPath: to };
   }
 
   /**
@@ -915,12 +1032,7 @@ class SessionRelayService extends Service {
     if (target === '') return out;
     out.exists = existsSync(target);
     if (!out.exists) return out;
-    const probe = join(target, `.relay-write-test-${process.pid}`);
-    try {
-      mkdirSync(probe, { recursive: true });
-      rmSync(probe, { recursive: true, force: true });
-      out.writable = true;
-    } catch { out.writable = false; }
+    out.writable = this.isWritable(target);
     const { index, error } = await this.loadIndex(target);
     out.index = error !== '' ? error : (index === null ? '' : `ok (${index.workspaces.length})`);
     out.rows = index === null ? 0 : index.workspaces.length;
@@ -1023,9 +1135,11 @@ class SessionRelayService extends Service {
       const routes = [
         { path: `${API_ROOT}/config`, operation: async () => this.describeConfig() },
         { path: `${API_ROOT}/config/update`, operation: async (input) => this.writeConfig(input) },
+        { path: `${API_ROOT}/initialize`, operation: async () => this.initialize() },
         { path: `${API_ROOT}/workspaces`, operation: async () => this.workspaces() },
         { path: `${API_ROOT}/workspaces/local`, operation: async () => this.localWorkspaces() },
         { path: `${API_ROOT}/workspaces/add`, operation: async (input) => this.addWorkspace(input) },
+        { path: `${API_ROOT}/workspaces/rename`, operation: async (input) => this.renameWorkspace(input) },
         { path: `${API_ROOT}/workspaces/remove`, operation: async (input) => this.removeWorkspace(input) },
         { path: `${API_ROOT}/push`, operation: async (input) => this.push(input) },
         { path: `${API_ROOT}/pull`, operation: async (input) => this.pull(input) },

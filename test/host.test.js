@@ -536,3 +536,163 @@ test('a relay target that does not exist is refused', async () => {
     rmSync(env.root, { recursive: true, force: true });
   }
 });
+
+test('initialize creates the folder layout and the index when the relay folder is missing', async () => {
+  const env = setup();
+  const fresh = join(env.root, 'fresh-relay');
+  try {
+    await withHome(env, async () => {
+      const relay = relayFor(env, [], { targetDir: fresh });
+      assert.equal(existsSync(fresh), false);
+
+      const first = await relay.initialize();
+      assert.equal(first.initialized, true);
+      assert.equal(first.writable, true);
+      assert.deepEqual(first.created, ['.', 'sessions', '.backup']);
+      assert.deepEqual(first.added, []);
+      assert.equal(existsSync(join(fresh, 'sessions')), true);
+      assert.equal(existsSync(join(fresh, '.backup')), true);
+      assert.equal(existsSync(join(fresh, 'relay-index.json')), true);
+      // The legacy mapping list is folded into the new index.
+      assert.deepEqual(
+        JSON.parse(readFileSync(join(fresh, 'relay-index.json'), 'utf8')).workspaces.map((row) => row.folder),
+        ['casz'],
+      );
+
+      // Idempotent: a second run reports nothing new.
+      const second = await relay.initialize();
+      assert.deepEqual(second.created, []);
+      assert.deepEqual(second.added, []);
+      assert.equal(second.folders, 1);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('initialize folds relay folders the index never saw into it', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      // An index written elsewhere knows only one folder; the folder on disk
+      // has a second one the index has never heard of.
+      writeFileSync(indexFile(env), JSON.stringify({
+        version: 1,
+        workspaces: [{ folder: 'casz', createdAt: '2026-01-01T00:00:00.000Z', hosts: {} }],
+      }));
+      mkdirSync(join(env.shared, 'sessions', 'other-project'), { recursive: true });
+
+      const relay = relayFor(env, []);
+      const result = await relay.initialize();
+      assert.deepEqual(result.added, ['other-project']);
+      // The index and `sessions/` already existed; only `.backup` was missing.
+      assert.deepEqual(result.created, ['.backup']);
+      assert.deepEqual(
+        JSON.parse(readFileSync(indexFile(env), 'utf8')).workspaces.map((row) => row.folder).sort(),
+        ['casz', 'other-project'],
+      );
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('initialize refuses to run without a relay folder', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const relay = relayFor(env, [], { targetDir: '' });
+      await assert.rejects(() => relay.initialize(), /还没有设定接力文件夹/);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('renaming a workspace moves the relay folder and its backups, and rewrites the index', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      // The legacy mapping list is cleared through the settings context; a
+      // settings context that ignores the write would re-seed `casz` on every
+      // read and put the old name back after the rename.
+      const settings = fakeSettings(relay.config);
+      relay.settingsCtx = settings;
+      await relay.push();
+      // A second push leaves a backup behind, so the rename has both trees to move.
+      writeLog(join(localBucket(env), 'session-b'), 'session-b', env.local);
+      await relay.push();
+      const before = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(before.workspaces[0].folder, 'casz');
+
+      const renamed = await relay.renameWorkspace({ folder: 'casz', next: 'casz-renamed' });
+      assert.equal(renamed.changed, true);
+      assert.deepEqual(renamed.moved, ['sessions', '.backup']);
+
+      // Both relay-side trees followed the name, and the old one is gone.
+      assert.equal(existsSync(join(env.shared, 'sessions', 'casz-renamed')), true);
+      assert.equal(existsSync(join(env.shared, 'sessions', 'casz')), false);
+      assert.equal(existsSync(join(env.shared, '.backup', 'casz-renamed')), true);
+      assert.equal(existsSync(join(env.shared, '.backup', 'casz')), false);
+      assert.equal(existsSync(join(relayBucket(env), 'session-a')), false);
+      assert.equal(existsSync(join(env.shared, 'sessions', 'casz-renamed', 'session-a')), true);
+
+      // The index entry is the only record of the name, and it now says so.
+      const after = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.deepEqual(after.workspaces.map((row) => row.folder), ['casz-renamed']);
+      // This machine's slot survived the rename untouched.
+      assert.equal(after.workspaces[0].hosts.TESTMACH.localPath, env.sessionDir);
+      assert.equal(after.workspaces[0].hosts.TESTMACH.projectPath, env.local);
+
+      // The renamed folder still pushes and pulls through the same mapping.
+      const workspaces = await relay.workspaces();
+      assert.deepEqual(workspaces.rows.map((row) => row.folder), ['casz-renamed']);
+      assert.equal(workspaces.rows[0].mapped, true);
+      const pushed = await relay.push();
+      assert.equal(pushed.ok, 1);
+      assert.equal(pushed.results[0].folder, 'casz-renamed');
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a rename to a name that is already taken is refused', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      await relay.push();
+      // A second folder exists on the relay side but is not in the index.
+      mkdirSync(join(env.shared, 'sessions', 'taken'), { recursive: true });
+
+      await assert.rejects(() => relay.renameWorkspace({ folder: 'casz', next: 'taken' }), /已经有这个文件夹/);
+      // The mapping is intact after the refusal.
+      const after = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.deepEqual(after.workspaces.map((row) => row.folder), ['casz']);
+      assert.equal(existsSync(join(env.shared, 'sessions', 'casz')), true);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('renaming to the same name changes nothing', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(localBucket(env), 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+      await relay.push();
+      const renamed = await relay.renameWorkspace({ folder: 'casz', next: 'casz' });
+      assert.equal(renamed.changed, false);
+      assert.deepEqual(renamed.moved, []);
+      assert.equal(existsSync(join(env.shared, 'sessions', 'casz')), true);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});

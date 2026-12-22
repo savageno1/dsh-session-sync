@@ -59,6 +59,9 @@ plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync
 设定 tab 里：
 
 - **接力文件夹**：承载接力的共享目录，必填。保存后自动生成索引文件并列出文件夹里已有的工作区。
+- **初始化**：按当前接力文件夹建好目录结构——文件夹本身、`sessions/`、`.backup/`，以及
+  `relay-index.json`（按 `sessions/` 下已有的目录生成默认索引，并把索引里漏掉的目录补进去）。
+  可以反复点：已经建好的部分会跳过，只汇报这次新建了几项、纳入了几个工作区。
 - **本机名称**：显示在索引里，留空自动用主机名。
 - **本机唯一识别码**：用于备份目录命名与索引槽位，留空自动生成 8 位（`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，
   去掉易混的 I/L/0/O/1），建议记下来。
@@ -73,6 +76,10 @@ plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync
   推送把本机会话目录整体复制到接力目录；拉取反向复制，并把会话 header 里的 `cwd` 改写成这个会话目录
   对应的项目路径（通过 `workspaceRegistry` 精确匹配，而不是从编码后的目录名反解——分隔符与 `-` 在编码里
   无法区分，反解会得到不存在的路径）。
+
+- **重命名**：改接力目录名称（`sessions/<名字>` 与 `.backup/<名字>` 一起改名），
+  `relay-index.json` 里的 `folder` 同步更新；本机会话目录与映射关系不变。
+  改名后其他机器下次同步即可读到新名称。重名或改名到已存在的目录会被拒绝，中途失败会把目录挪回原名。
 
 ## 用法
 
