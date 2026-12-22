@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectKey, readSessionHeader, rewriteSessionCwd } from './lib/relay.js';
 import {
@@ -421,7 +421,7 @@ class SessionRelayService extends Service {
    * @returns {boolean} whether anything changed.
    */
   normalizeLegacyLocalPaths(index, machineId) {
-    const root = `${sessionsRoot()}/`;
+    const root = `${sessionsRoot()}${sep}`;
     let changed = false;
     for (const row of index.workspaces) {
       const host = row.hosts[machineId];
@@ -704,7 +704,7 @@ class SessionRelayService extends Service {
     // The index stores the Host's session directory for the workspace. A
     // project directory here would be encoded again by localBucket() and point
     // at a directory the Host never writes to.
-    if (!localPath.startsWith(`${sessionsRoot()}/`)) {
+    if (!localPath.startsWith(`${sessionsRoot()}${sep}`)) {
       throw new Error(`本机工作区路径要在会话目录下：${sessionsRoot()}`);
     }
     // A session directory is an opaque bucket; the project path it belongs to
