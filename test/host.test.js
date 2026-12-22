@@ -40,8 +40,18 @@ function setup() {
 
 /** The plugin under a real context with the services the relay path asks for. */
 function relayFor(env, attached, config = {}) {
+  // Recording doubles for the projection cache: `primed` collects the sessions
+  // a pull re-checkpointed, and `cacheRows` decides which records still match
+  // the header they are served for.
+  const primed = [];
+  const checked = [];
+  let cacheRows = () => undefined;
   const ctx = new Context();
-  ctx.provide('sessions', { get: () => undefined, list: () => [] });
+  ctx.provide('sessions', {
+    get: () => undefined,
+    list: () => [],
+    prepare: (data) => ({ id: data.header.id }),
+  });
   ctx.provide('workspaceRegistry', {
     list: () => [{ id: 'ws-casz', title: 'casz', path: env.local }],
     async resolveByPath(path) {
@@ -52,13 +62,24 @@ function relayFor(env, attached, config = {}) {
     async create(path) { return this.resolveByPath(path) },
     async indexHeaders() {},
   });
-  return new Relay(ctx, {
+  ctx.provide('sessionData', {
+    async open(id) { return { id, header: { id }, async close() {} } },
+  });
+  ctx.provide('sessionProjectionCache', {
+    checkpointRowsForHeader(header) { checked.push(header.id); return cacheRows(header); },
+    async write(session) { primed.push(session.id); },
+  });
+  const relay = new Relay(ctx, {
     targetDir: env.shared,
     machineName: 'test-machine',
     machineId: 'TESTMACH',
     workspaces: [{ name: 'casz', localPath: env.sessionDir, repo: '', branch: 'main' }],
     ...config,
   });
+  relay.primed = primed;
+  relay.checked = checked;
+  relay.setCacheRows = (decide) => { cacheRows = decide; };
+  return relay;
 }
 
 async function withHome(env, run) {
@@ -174,6 +195,65 @@ test('pull backs up the local side, replaces it and rewrites every header', asyn
       assert.equal((await readSessionHeader(join(localBucket(env), 'session-b'))).cwd, env.local);
       assert.deepEqual(attached.map((row) => row.id).sort(), ['session-a', 'session-b']);
       assert.equal(attached.every((row) => row.path === env.local), true);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a pull re-checkpoints the projection cache for the sessions it wrote', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(relayBucket(env), 'session-a'), 'session-a', '/Users/ray/projects/casz');
+      writeLog(join(relayBucket(env), 'session-b'), 'session-b', '/Users/ray/projects/casz');
+      const relay = relayFor(env, []);
+
+      const pulled = await relay.pull();
+      assert.equal(pulled.ok, 1);
+      // The rewritten cwd no longer matches the record written on the other
+      // machine, so both sessions are re-checkpointed against the new identity.
+      assert.equal(pulled.results[0].primed, 2);
+      assert.deepEqual([...relay.checked].sort(), ['session-a', 'session-b']);
+      assert.deepEqual([...relay.primed].sort(), ['session-a', 'session-b']);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a pull leaves a projection record that still matches the header alone', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      // Same-machine pull: the header keeps this machine's path, so the stored
+      // record is still valid and the session must not be reopened.
+      writeLog(join(relayBucket(env), 'session-same'), 'session-same', env.local);
+      const relay = relayFor(env, []);
+      relay.setCacheRows((header) => (header.cwd === env.local ? { title: { ver: 1, seq: 1, val: 'kept' } } : undefined));
+
+      const pulled = await relay.pull();
+      assert.equal(pulled.ok, 1);
+      assert.equal(pulled.results[0].primed, 0);
+      assert.deepEqual(relay.checked, ['session-same']);
+      assert.deepEqual(relay.primed, []);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('repairing titles re-checkpoints every mapped local session directory', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      writeLog(join(env.sessionDir, 'session-a'), 'session-a', env.local);
+      const relay = relayFor(env, []);
+
+      const repaired = await relay.repairTitles();
+      assert.equal(repaired.ok, 1);
+      assert.equal(repaired.results[0].primed, 1);
+      assert.deepEqual(relay.primed, ['session-a']);
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });

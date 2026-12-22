@@ -86,7 +86,13 @@
 3. 先把本机侧整目录复制到备份目录（跨卷时用复制 + 删除），再执行 `replaceDirectory(relay, local, { prepare })`。
 4. `prepare` 在暂存目录上逐个会话调用 `rewriteSessionCwd(dir, localPath)`，把会话头 `cwd` 改写为本机路径；
    非会话目录的改写失败被忽略。
-5. `attachSessions()`：刷新注册表的头索引后逐个 `attachSession()`，让会话立即出现在对应工作区。
+5. `primeProjectionCache()`：逐个会话重建投影缓存记录。缓存记录绑定会话生命周期（`version`、
+   `createdAt`、`cwd`、`isSeeded`），`cwd` 被改写后，另一台机器写下的记录不再匹配：冷列表按 header
+   读缓存，读不到标题，会话行显示「未命名」，直到点开会话才会重建。这里用
+   `sessionData.open(id, { mode: 'write' })` + `sessions.prepare(data, { mode: 'restore' })` 打开会话，
+   再 `sessionProjectionCache.write(session)` 按新身份落一条记录；记录仍匹配的会话跳过（不重开、
+   也不会多出 resume 标记）。
+6. `attachSessions()`：刷新注册表的头索引后逐个 `attachSession()`，让会话立即出现在对应工作区。
 
 **备份命名**：`<机器码>_<PUSH|PULL>_<YYYYMMDD-HHmmss>`，同一秒内重复时追加 `-2`、`-3`……
 

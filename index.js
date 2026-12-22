@@ -878,16 +878,17 @@ class SessionRelayService extends Service {
   }
 
   /**
-   * Whether a session directory is live: its directory name, or the id in its
-   * header, is held by the Host.
+   * Whether any session directory under `dir` is live: a directory name, or
+   * the id in its header, held by the Host.
    */
-  dirIsLive(dir) {
-    const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? '';
-    if (this.isLive(name)) return true;
-    try {
-      const header = readSessionHeader(dir);
-      if (header !== null && typeof header.id === 'string' && this.isLive(header.id)) return true;
-    } catch { /* an unreadable header is not proof of being live */ }
+  async hasLiveSession(dir) {
+    for (const name of this.listSessionDirs(dir)) {
+      if (this.isLive(name)) return true;
+      let header = null;
+      try { header = await readSessionHeader(join(dir, name)); } catch { header = null; }
+      // An unreadable header is not proof of being live.
+      if (header !== null && this.isLive(header.id)) return true;
+    }
     return false;
   }
 
@@ -963,14 +964,16 @@ class SessionRelayService extends Service {
   async pullOne(config, mapping) {
     const local = this.localBucket(mapping);
     const relay = this.relayBucket(config.targetDir, mapping.folder);
-    const result = { folder: mapping.folder, ok: false, sessions: 0, skipped: 0, bytes: 0, backup: '', error: '' };
+    const result = {
+      folder: mapping.folder, ok: false, sessions: 0, skipped: 0, bytes: 0, primed: 0, backup: '', error: '',
+    };
     return this.withLock(mapping.folder, async () => {
       try {
         if (!existsSync(relay)) {
           result.error = '接力目录不存在，先推送一次。';
           return result;
         }
-        if (this.listSessionDirs(local).some((name) => this.dirIsLive(join(local, name)))) {
+        if (await this.hasLiveSession(local)) {
           result.error = '这个工作区有正在运行的会话，稍后再拉取。';
           result.skipped = 1;
           return result;
@@ -997,6 +1000,12 @@ class SessionRelayService extends Service {
         result.backup = backup;
         result.sessions = this.listSessionDirs(local).length;
         result.bytes = directoryStats(relay).size;
+        // The pulled headers now carry this machine's project path, so the
+        // projection records written on the other machine no longer match and
+        // the cold session list would show every row as 未命名 until the
+        // session is opened once. Repair the cache while the pull is here.
+        // A display-cache repair must never fail the pull itself.
+        result.primed = await this.primeProjectionCache(local).catch(() => 0);
         pruneBackups(this.backupRoot(config.targetDir, mapping.folder), BACKUP_KEEP);
         await this.touchHost(config, mapping.folder, { lastPull: new Date().toISOString() });
       } catch (error) {
@@ -1004,6 +1013,77 @@ class SessionRelayService extends Service {
       }
       return result;
     });
+  }
+
+  /**
+   * Re-checkpoint the projection cache for the sessions a pull just wrote.
+   *
+   * A cache record is bound to its session's lifecycle identity, and `cwd` is
+   * part of that identity. A pull rewrites every header's `cwd` to this
+   * machine's project path, so a record written on the other machine stops
+   * matching: the cold session list reads the record by header alone, serves
+   * nothing, and every row shows 未命名 until the session is opened once and
+   * the cache is rewritten. Opening each pulled session through the store and
+   * checkpointing it repairs the record against the new identity.
+   *
+   * A record that still matches is left alone. It needs no rewrite, and
+   * preparing a session appends a resume marker, so skipping is also what
+   * keeps a pull that did not change any path from touching the logs.
+   *
+   * Best effort throughout: the log is the source of truth, and a failed
+   * checkpoint only costs the user one click per session.
+   *
+   * @param {string} dir - the local session directory a pull just replaced.
+   * @returns {Promise<number>} how many sessions were re-checkpointed.
+   */
+  async primeProjectionCache(dir) {
+    const data = this.ctx.get('sessionData');
+    const cache = this.ctx.get('sessionProjectionCache');
+    const sessions = this.ctx.get('sessions');
+    if (data === undefined || cache === undefined || sessions === undefined) return 0;
+    let primed = 0;
+    for (const name of this.listSessionDirs(dir)) {
+      let header = null;
+      try { header = await readSessionHeader(join(dir, name)); } catch { header = null; }
+      if (header === null || this.isLive(header.id)) continue;
+      let current;
+      try { current = cache.checkpointRowsForHeader(header); } catch { current = undefined; }
+      if (current !== undefined) continue;
+      let opened;
+      try {
+        opened = await data.open(header.id, { mode: 'write' });
+        await cache.write(sessions.prepare(opened, { mode: 'restore' }));
+        primed += 1;
+      } catch { /* best effort: the row is a display cache, the log is the truth */ }
+      finally { if (opened !== undefined) await opened.close().catch(() => {}) }
+    }
+    return primed;
+  }
+
+  /**
+   * Re-checkpoint the projection cache for every mapped local session
+   * directory, without touching the relay folder. A pull does this for the
+   * sessions it writes; this is the repair path for sessions pulled by an
+   * older build, or after the mapping's project path was edited.
+   */
+  async repairTitles(input = {}) {
+    const config = await this.requireTarget();
+    const { mappings, error } = await this.resolveMappings(config, input?.folders);
+    if (error !== '') throw new Error(error);
+    const results = [];
+    for (const mapping of mappings) {
+      const dir = this.localBucket(mapping);
+      if (!existsSync(dir)) {
+        results.push({ folder: mapping.folder, ok: false, primed: 0, error: '本机还没有这个工作区的会话目录。' });
+        continue;
+      }
+      try {
+        results.push({ folder: mapping.folder, ok: true, primed: await this.primeProjectionCache(dir), error: '' });
+      } catch (reason) {
+        results.push({ folder: mapping.folder, ok: false, primed: 0, error: messageOf(reason) });
+      }
+    }
+    return this.summarize('TITLES', results);
   }
 
   /** Record when this machine last pushed or pulled a folder. */
@@ -1130,7 +1210,7 @@ class SessionRelayService extends Service {
       const headers = [];
       for (const name of names) {
         try {
-          const header = readSessionHeader(join(dir, name));
+          const header = await readSessionHeader(join(dir, name));
           if (header !== null) headers.push(header);
         } catch { /* not a session */ }
       }
@@ -1211,6 +1291,7 @@ class SessionRelayService extends Service {
         { path: `${API_ROOT}/workspaces/add`, operation: async (input) => this.addWorkspace(input) },
         { path: `${API_ROOT}/workspaces/rename`, operation: async (input) => this.renameWorkspace(input) },
         { path: `${API_ROOT}/workspaces/note`, operation: async (input) => this.setWorkspaceNote(input) },
+        { path: `${API_ROOT}/titles/repair`, operation: async (input) => this.repairTitles(input) },
         { path: `${API_ROOT}/workspaces/remove`, operation: async (input) => this.removeWorkspace(input) },
         { path: `${API_ROOT}/push`, operation: async (input) => this.push(input) },
         { path: `${API_ROOT}/pull`, operation: async (input) => this.pull(input) },
