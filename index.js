@@ -21,6 +21,11 @@ import {
   safeFolderName,
 } from './lib/relay.js';
 
+const directoryName = (value) => {
+  const parts = String(value || '').split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : String(value || '').trim();
+};
+
 const Config = z.object({
   // Folder (iCloud Drive, 坚果云, OneDrive, NAS mount...) that carries the relay
   // between machines. Empty until the user picks one.
@@ -485,6 +490,7 @@ class SessionRelayService extends Service {
       return {
         folder: row.folder,
         localPath,
+        projectPath: host && typeof host.projectPath === 'string' ? host.projectPath : '',
         relayPath,
         mapped: host !== undefined && host.localPath !== '',
         local: directoryStats(localPath),
@@ -501,9 +507,30 @@ class SessionRelayService extends Service {
         })),
       };
     });
+    // Two pools the cards can act on directly: local session directories that
+    // nothing maps yet (push one to create its mapping) and relay folders the
+    // index does not know (pull one to create its mapping).
+    const mappedLocal = new Set(rows.filter((row) => row.mapped).map((row) => row.localPath));
+    const mappedFolders = new Set(rows.map((row) => row.folder));
+    const localOnly = this.localWorkspaces().rows
+      .filter((entry) => !mappedLocal.has(entry.path))
+      .map((entry) => ({
+        folder: safeFolderName(entry.title || directoryName(entry.path)) || directoryName(entry.path),
+        path: entry.path,
+        title: entry.title,
+        projectPath: entry.projectPath,
+        ...directoryStats(entry.path),
+      }));
+    const relayRoot = join(target, SESSIONS_DIR);
+    const relayOnly = this.listSessionDirs(relayRoot)
+      .filter((name) => !mappedFolders.has(name))
+      .map((name) => {
+        const path = join(relayRoot, name);
+        return { folder: name, path, ...directoryStats(path) };
+      });
     return {
       targetDir: target, machineId, machineName: config.machineName,
-      exists: true, created, error: '', indexPath: this.indexFile(target), revision, rows,
+      exists: true, created, error: '', indexPath: this.indexFile(target), revision, rows, localOnly, relayOnly,
     };
   }
 
