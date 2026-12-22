@@ -29,10 +29,13 @@ function setup() {
   const home = join(root, 'home');
   const shared = join(root, 'shared');
   const local = join(root, 'local', 'casz');
+  // The Host's session directory for `local` — what the index stores.
+  const sessionDir = join(home, 'sessions', projectKey(local));
   mkdirSync(home, { recursive: true });
   mkdirSync(shared, { recursive: true });
   mkdirSync(local, { recursive: true });
-  return { root, home, shared, local };
+  mkdirSync(sessionDir, { recursive: true });
+  return { root, home, shared, local, sessionDir };
 }
 
 /** The plugin under a real context with the services the relay path asks for. */
@@ -40,6 +43,7 @@ function relayFor(env, attached, config = {}) {
   const ctx = new Context();
   ctx.provide('sessions', { get: () => undefined, list: () => [] });
   ctx.provide('workspaceRegistry', {
+    list: () => [{ id: 'ws-casz', title: 'casz', path: env.local }],
     async resolveByPath(path) {
       return {
         async attachSession(id) { attached.push({ path, id }) },
@@ -52,7 +56,7 @@ function relayFor(env, attached, config = {}) {
     targetDir: env.shared,
     machineName: 'test-machine',
     machineId: 'TESTMACH',
-    workspaces: [{ name: 'casz', localPath: env.local, repo: '', branch: 'main' }],
+    workspaces: [{ name: 'casz', localPath: env.sessionDir, repo: '', branch: 'main' }],
     ...config,
   });
 }
@@ -68,7 +72,7 @@ async function withHome(env, run) {
   }
 }
 
-const localBucket = (env) => join(env.home, 'sessions', projectKey(env.local));
+const localBucket = (env) => env.sessionDir;
 const relayBucket = (env) => join(env.shared, 'sessions', 'casz');
 const indexFile = (env) => join(env.shared, 'relay-index.json');
 
@@ -117,7 +121,7 @@ test('push copies the whole local bucket and creates the index on first use', as
       const index = JSON.parse(readFileSync(indexFile(env), 'utf8'));
       assert.equal(index.version, 1);
       assert.deepEqual(index.workspaces.map((row) => row.folder), ['casz']);
-      assert.equal(index.workspaces[0].hosts.TESTMACH.localPath, env.local);
+      assert.equal(index.workspaces[0].hosts.TESTMACH.localPath, env.sessionDir);
 
       // The legacy mapping list is folded in once and then cleared.
       assert.deepEqual(updates.at(-1).patch, { workspaces: [] });
@@ -186,7 +190,7 @@ test('pull refuses a workspace that has a live session', async () => {
       ctx.provide('sessions', { get: (id) => (id === 'session-running' ? { id } : undefined) });
       const relay = new Relay(ctx, {
         targetDir: env.shared, machineId: 'TESTMACH', machineName: 'test',
-        workspaces: [{ name: 'casz', localPath: env.local }],
+        workspaces: [{ name: 'casz', localPath: env.sessionDir }],
       });
 
       const pulled = await relay.pull();
@@ -224,10 +228,10 @@ test('adding and removing a mapping rewrites the index', async () => {
   try {
     await withHome(env, async () => {
       const relay = relayFor(env, [], { workspaces: [] });
-      await relay.addWorkspace({ folder: 'casz', localPath: env.local });
+      await relay.addWorkspace({ folder: 'casz', localPath: env.sessionDir });
       let value = await relay.workspaces();
       assert.equal(value.rows[0].mapped, true);
-      assert.equal(value.rows[0].localPath, env.local);
+      assert.equal(value.rows[0].localPath, env.sessionDir);
 
       await relay.removeWorkspace({ folder: 'casz' });
       value = await relay.workspaces();
@@ -274,21 +278,26 @@ test('two machines sharing one relay folder exchange a workspace', async () => {
       const localB = join(env.root, 'local-b', 'casz');
       mkdirSync(homeB, { recursive: true });
       mkdirSync(localB, { recursive: true });
+      const sessionB = join(homeB, 'sessions', projectKey(localB));
+      mkdirSync(sessionB, { recursive: true });
       const previous = process.env.DSH_HOME;
       process.env.DSH_HOME = homeB;
       try {
         const ctx = new Context();
         ctx.provide('sessions', { get: () => undefined });
+        ctx.provide('workspaceRegistry', {
+          list: () => [{ id: 'ws-b', title: 'casz', path: localB }],
+        });
         const relayB = new Relay(ctx, {
           targetDir: env.shared,
           machineId: 'MACHINEB',
           machineName: 'home',
-          workspaces: [{ name: 'casz', localPath: localB }],
+          workspaces: [{ name: 'casz', localPath: sessionB }],
         });
         const pulled = await relayB.pull();
         assert.equal(pulled.ok, 1);
         assert.equal(
-          (await readSessionHeader(join(homeB, 'sessions', projectKey(localB), 'session-a'))).cwd,
+          (await readSessionHeader(join(sessionB, 'session-a'))).cwd,
           localB,
         );
         // Both machines now own a slot in the same index entry.
@@ -326,7 +335,7 @@ test('the workspaces list reports the revision after its own writes', async () =
       assert.equal(settings.state.revision, 3);
       assert.equal(value.revision, 3);
       assert.equal(value.machineId.length, 8);
-      assert.equal(value.rows[0].localPath, env.local);
+      assert.equal(value.rows[0].localPath, env.sessionDir);
       assert.deepEqual(config.workspaces, []);
 
       // Saving against the reported revision succeeds; a stale one is refused.
@@ -405,7 +414,7 @@ test('a saved target directory is what the next read returns', async () => {
   }
 });
 
-test('localWorkspaces lists the registered workspaces sorted by title', async () => {
+test('localWorkspaces lists the session directories sorted by title', async () => {
   const env = setup();
   try {
     await withHome(env, async () => {
@@ -414,16 +423,43 @@ test('localWorkspaces lists the registered workspaces sorted by title', async ()
       ctx.provide('workspaceRegistry', {
         list: () => [
           { title: 'zeta', path: '/tmp/zeta' },
-          { title: 'alpha', path: '/tmp/alpha' },
+          { title: 'casz', path: env.local },
           { title: '', path: '' },
         ],
       });
+      const other = join(env.home, 'sessions', projectKey('/tmp/zeta'));
+      mkdirSync(other, { recursive: true });
       const relay = new Relay(ctx, { targetDir: env.shared, machineName: 'm', machineId: 'MACHINEA', workspaces: [] });
       const value = relay.localWorkspaces();
-      assert.deepEqual(value.rows, [
-        { title: 'alpha', path: '/tmp/alpha' },
-        { title: 'zeta', path: '/tmp/zeta' },
-      ]);
+      // Every entry is a directory under the Host's sessions root, labelled
+      // with the workspace it belongs to and carrying its project path.
+      assert.deepEqual(value.rows.map((row) => row.title), ['casz', 'zeta']);
+      assert.deepEqual(value.rows.map((row) => row.projectPath), [env.local, '/tmp/zeta']);
+      assert.deepEqual(value.rows.map((row) => row.path), [env.sessionDir, other]);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('an index written with project paths is rewritten to session directories', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      // What an older release left behind: the project directory, not the
+      // session directory the Host stores sessions in.
+      writeFileSync(indexFile(env), JSON.stringify({
+        version: 1,
+        workspaces: [{ folder: 'casz', createdAt: '2026-01-01T00:00:00.000Z', hosts: {
+          TESTMACH: { name: 'test-machine', localPath: env.local, updatedAt: '2026-01-01T00:00:00.000Z' },
+        } }],
+      }));
+      const relay = relayFor(env, []);
+      const { index } = await relay.readWorkspaces();
+      assert.equal(index.workspaces[0].hosts.TESTMACH.localPath, env.sessionDir);
+      // And the rewritten file is what the next read sees.
+      const stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(stored.workspaces[0].hosts.TESTMACH.localPath, env.sessionDir);
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });

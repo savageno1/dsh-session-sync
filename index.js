@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
-import { join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -299,7 +299,9 @@ class SessionRelayService extends Service {
 
   /**
    * Fold the legacy `workspaces[]` config into an index: each old mapping
-   * becomes a folder whose slot for the current machine points at its path.
+   * becomes a folder whose slot for the current machine points at its session
+   * directory. The legacy list spelled the project directory, so it is encoded
+   * into the session directory the Host actually stores sessions under.
    * @returns {{ added: number, mapped: number }}
    */
   seedFromLegacy(index, config, machineId) {
@@ -316,8 +318,13 @@ class SessionRelayService extends Service {
         added += 1;
       }
       const row = index.workspaces.find((item) => item.folder === folder);
-      // Older profiles spelled the local directory `path`; read it once here.
-      const localPath = mapping.localPath || mapping.path || '';
+      // A legacy `localPath` was already a session directory; `path` was the
+      // project directory and has to be encoded into one.
+      const legacySessionDir = typeof mapping.localPath === 'string' ? mapping.localPath.trim() : '';
+      const legacyProjectPath = typeof mapping.path === 'string' ? mapping.path.trim() : '';
+      const localPath = legacySessionDir !== ''
+        ? legacySessionDir
+        : (legacyProjectPath !== '' ? join(sessionsRoot(), projectKey(expand(legacyProjectPath))) : '');
       if (localPath !== '' && row.hosts[machineId] === undefined) {
         row.hosts[machineId] = { name: config.machineName, localPath, updatedAt: now };
         mapped += 1;
@@ -347,25 +354,71 @@ class SessionRelayService extends Service {
         });
       }
     }
+    // Index files written before `localPath` meant a session directory hold a
+    // project directory. Encode those once so push and pull read the right
+    // bucket; the check is cheap and the rewrite is idempotent.
+    if (config.machineId !== '' && this.normalizeLegacyLocalPaths(index, config.machineId)) {
+      await this.writeIndex(config.targetDir, index).catch(() => {});
+    }
     return { index, created, error, machineId: config.machineId };
   }
 
   /**
-   * The workspaces DSH has registered on this machine, for the mapping
-   * dialog's picker. The registry is the authority on what a workspace is
-   * here, so the panel does not have to guess from session headers.
+   * Rewrite a host slot that holds a project directory into the session
+   * directory the Host actually uses for it.
+   * @returns {boolean} whether anything changed.
+   */
+  normalizeLegacyLocalPaths(index, machineId) {
+    const root = `${sessionsRoot()}/`;
+    let changed = false;
+    for (const row of index.workspaces) {
+      const host = row.hosts[machineId];
+      if (host === undefined || typeof host.localPath !== 'string') continue;
+      const current = expand(host.localPath).trim();
+      if (current === '' || current.startsWith(root)) continue;
+      try {
+        host.localPath = join(sessionsRoot(), projectKey(current));
+        changed = true;
+      } catch { /* not a project path; leave it as written */ }
+    }
+    return changed;
+  }
+
+  /**
+   * This machine's session directories, for the mapping dialog's picker. These
+   * are the buckets push and pull read and write, so the panel must offer
+   * exactly the directories the Host uses.
    * @returns {{ rows: { title: string, path: string }[] }}
    */
   localWorkspaces() {
+    const root = sessionsRoot();
+    let names;
+    try {
+      names = readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name);
+    } catch { names = []; }
     let registry;
     try { registry = this.ctx.get('workspaceRegistry'); } catch { registry = undefined; }
-    if (registry === undefined || typeof registry.list !== 'function') return { rows: [] };
-    let rows;
-    try { rows = registry.list(); } catch { return { rows: [] }; }
+    let workspaces = [];
+    try {
+      if (registry !== undefined && typeof registry.list === 'function') workspaces = registry.list();
+    } catch { workspaces = []; }
+    // Label each directory with the workspace it belongs to, so the list says
+    // `casz` rather than an encoded name.
+    const titles = new Map();
+    for (const item of workspaces) {
+      const path = String(item.path ?? '');
+      if (path === '') continue;
+      try { titles.set(projectKey(path), String(item.title ?? '')); } catch { /* unreachable */ }
+    }
     return {
-      rows: rows
-        .map((item) => ({ title: String(item.title ?? ''), path: String(item.path ?? '') }))
-        .filter((item) => item.path !== '')
+      rows: names
+        .map((name) => ({
+          title: titles.get(name) ?? name,
+          path: join(root, name),
+          projectPath: this.projectPathForSessionDir(join(root, name)),
+        }))
         .sort((a, b) => a.title.localeCompare(b.title)),
     };
   }
@@ -426,6 +479,13 @@ class SessionRelayService extends Service {
     const localPath = expand(String(input?.localPath ?? '')).trim();
     if (folder === '') throw new Error('工作区目录名称无效。');
     if (localPath === '') throw new Error('本机工作区路径无效。');
+    if (!isAbsolute(localPath)) throw new Error('本机工作区路径必须是绝对路径。');
+    // The index stores the Host's session directory for the workspace. A
+    // project directory here would be encoded again by localBucket() and point
+    // at a directory the Host never writes to.
+    if (!localPath.startsWith(`${sessionsRoot()}/`)) {
+      throw new Error(`本机工作区路径要在会话目录下：${sessionsRoot()}`);
+    }
     const config = await this.identity();
     if (config.targetDir === '') throw new Error('还没有设定接力文件夹。');
     const { index } = await this.readWorkspaces();
@@ -473,9 +533,40 @@ class SessionRelayService extends Service {
     return { ...config, targetDir: target };
   }
 
-  /** This machine's session directory for a workspace, keyed by its local path. */
+  /**
+   * This machine's session directory for a workspace. The index stores the
+   * directory itself, not the project directory it was encoded from, so the
+   * bucket is the path as written — a project path would be encoded here and
+   * land on a directory the Host does not use.
+   * @param {{ localPath: string }} mapping
+   * @returns {string}
+   */
   localBucket(mapping) {
-    return join(sessionsRoot(), projectKey(mapping.localPath));
+    return expand(mapping.localPath).trim();
+  }
+
+  /**
+   * The project directory a session directory belongs to. The Host derives a
+   * session directory from the project path, so the registry is the authority:
+   * encode each workspace's path and match the directory name. A path is not
+   * decodable from its name (separators and `-` are indistinguishable), so
+   * this lookup is the only reliable way back.
+   * @param {string} sessionDir
+   * @returns {string} the project directory, or '' when the Host does not own it.
+   */
+  projectPathForSessionDir(sessionDir) {
+    let registry;
+    try { registry = this.ctx.get('workspaceRegistry'); } catch { registry = undefined; }
+    if (registry === undefined || typeof registry.list !== 'function') return '';
+    let workspaces;
+    try { workspaces = registry.list(); } catch { return ''; }
+    const name = basename(sessionDir);
+    for (const item of workspaces) {
+      const path = String(item.path ?? '');
+      if (path === '') continue;
+      try { if (projectKey(path) === name) return path; } catch { /* unreachable */ }
+    }
+    return '';
   }
 
   /** The relay directory a folder owns. */
@@ -580,7 +671,8 @@ class SessionRelayService extends Service {
 
   /**
    * Pull one workspace: back up the local side, then replace it with the relay
-   * directory, rewriting every session header's cwd to this machine's path.
+   * directory, rewriting every session header's cwd to the project directory
+   * this session directory belongs to.
    * A workspace with a live session is refused: replacing its directory would
    * tear the session out from under the Host.
    */
@@ -603,10 +695,16 @@ class SessionRelayService extends Service {
         // Back the local side up before anything is touched, so a failed pull
         // still leaves the workspace with its old sessions.
         if (existsSync(local)) copyDirectory(local, backup);
+        // The relay headers carry the pusher's project path. Rewriting is what
+        // makes the pulled sessions land in this machine's workspace, so the
+        // target has to be resolved exactly — decoding the directory name is
+        // lossy and silently produces paths that do not exist.
+        const cwd = this.projectPathForSessionDir(local);
         await replaceDirectory(relay, local, {
           prepare: async (staging) => {
+            if (cwd === '') return;
             for (const name of this.listSessionDirs(staging)) {
-              try { await rewriteSessionCwd(join(staging, name), mapping.localPath); }
+              try { await rewriteSessionCwd(join(staging, name), cwd); }
               catch { /* a non-session folder is left alone */ }
             }
           },
@@ -742,6 +840,13 @@ class SessionRelayService extends Service {
     const results = [];
     for (const mapping of mappings) {
       const dir = this.localBucket(mapping);
+      // Sessions belong to the project workspace, not to the session
+      // directory they are stored in.
+      const workspacePath = this.projectPathForSessionDir(dir);
+      if (workspacePath === '') {
+        results.push({ id: mapping.folder, workspace: dir, status: 'attach-failed', error: '这个会话目录不属于任何已注册工作区。' });
+        continue;
+      }
       const names = this.listSessionDirs(dir);
       const headers = [];
       for (const name of names) {
@@ -755,12 +860,12 @@ class SessionRelayService extends Service {
       }
       for (const name of names) {
         try {
-          let entity = await registry.resolveByPath(mapping.localPath);
-          if (entity === undefined) entity = await registry.create(mapping.localPath);
+          let entity = await registry.resolveByPath(workspacePath);
+          if (entity === undefined) entity = await registry.create(workspacePath);
           await entity.attachSession(name);
-          results.push({ id: name, workspace: mapping.localPath, status: 'attached' });
+          results.push({ id: name, workspace: workspacePath, status: 'attached' });
         } catch (error) {
-          results.push({ id: name, workspace: mapping.localPath, status: 'attach-failed', error: messageOf(error) });
+          results.push({ id: name, workspace: workspacePath, status: 'attach-failed', error: messageOf(error) });
         }
       }
     }
