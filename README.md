@@ -100,6 +100,7 @@ plugin_manager action=install_bundle target=github:savageno1/dsh-session-sync
 
 ## 约束
 
+- 插件**不自带** `@deepseek-ai/cordis`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery`：运行时优先从当前 DSH 安装（`DSH_INSTALL_DIR`）加载宿主自带的那一份，找不到才回退到包名解析。这样不会出现两份 Cordis、两份工具 schema 的重复实例；`devDependencies` 里钉的那三份只供仓库外（`node --test`）跑测试用。
 - 同步前请**完全退出 DSH**，避免复制到写一半的文件。
 - 有**正在运行的会话**时，该工作区的拉取会被拒绝（推送仍可读取快照）。
 - 两台机器的**工作区路径可以不同**：索引里各自记录本机路径，拉取时改写会话头 `cwd`。

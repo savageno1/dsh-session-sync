@@ -12,14 +12,42 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } 
 import { rename, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
-import { Service } from '@deepseek-ai/cordis';
-import z from '@deepseek-ai/schemastery';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { pathToFileURL } from 'node:url';
 import { projectKey, readSessionHeader, rewriteSessionCwd } from './lib/relay.js';
 import {
   copyDirectory, directoryStats, listBackups, pruneBackups, replaceDirectory,
   moveDirectory, safeFolderName,
 } from './lib/relay.js';
+
+// The packages DSH ships with (`@deepseek-ai/cordis`, `@deepseek-ai/schemastery`,
+// `@deepseek-ai/dsh-tools`) belong to the running host. Importing them by bare
+// name would resolve this repository's own copies first whenever the plugin is
+// linked from a checkout, which leaves the plugin running on a second, older
+// copy of Cordis and of the tool schema. So resolve them from the host install
+// when it is known (`DSH_INSTALL_DIR` is exported by DSH), and fall back to the
+// bare specifier for plain `node --test` runs outside the host.
+const hostPackages = new Map([
+  ['@deepseek-ai/cordis', 'lib/index.js'],
+  ['@deepseek-ai/schemastery', 'lib/index.mjs'],
+  ['@deepseek-ai/dsh-tools', 'lib/index.js'],
+]);
+
+async function importHostPackage(name) {
+  const install = process.env.DSH_INSTALL_DIR;
+  const entry = hostPackages.get(name);
+  if (install && entry) {
+    try {
+      return await import(pathToFileURL(`${install}/node_modules/${name}/${entry}`).href);
+    } catch {
+      // The host layout changed, or the package is not shipped there: fall back.
+    }
+  }
+  return import(name);
+}
+
+const { Service } = await importHostPackage('@deepseek-ai/cordis');
+const { default: z } = await importHostPackage('@deepseek-ai/schemastery');
+const { defineTool } = await importHostPackage('@deepseek-ai/dsh-tools');
 
 const directoryName = (value) => {
   const parts = String(value || '').split(/[\\/]/).filter(Boolean);
