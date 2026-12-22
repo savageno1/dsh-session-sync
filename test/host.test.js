@@ -282,19 +282,41 @@ test('adding and removing a mapping rewrites the index', async () => {
   }
 });
 
-test('a project path that does not belong to the session directory is refused', async () => {
+test('an explicitly chosen project path is stored as given', async () => {
   const env = setup();
   try {
     await withHome(env, async () => {
       const relay = relayFor(env, [], { workspaces: [] });
-      await assert.rejects(
-        () => relay.addWorkspace({ folder: 'casz', localPath: env.sessionDir, projectPath: '/somewhere/else' }),
-        /对应的项目路径是/,
-      );
+      const saved = await relay.addWorkspace({ folder: 'casz', localPath: env.sessionDir, projectPath: '/somewhere/else' });
+      assert.equal(saved.projectPath, '/somewhere/else');
       await assert.rejects(
         () => relay.addWorkspace({ folder: 'casz', localPath: env.local }),
         /要在会话目录下/,
       );
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('editing a mapping updates the machine slot', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const relay = relayFor(env, [], { workspaces: [] });
+      await relay.addWorkspace({ folder: 'casz', localPath: env.sessionDir, projectPath: env.local });
+      // The card editor re-points the same relay folder at another session
+      // directory and project directory on this machine.
+      const edited = await relay.addWorkspace({ folder: 'casz', localPath: join(env.home, 'sessions', 'default'), projectPath: '/elsewhere/project' });
+      assert.equal(edited.localPath, join(env.home, 'sessions', 'default'));
+      assert.equal(edited.projectPath, '/elsewhere/project');
+      const stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.deepEqual(stored.workspaces, [{ folder: 'casz', createdAt: stored.workspaces[0].createdAt, hosts: { TESTMACH: {
+        name: 'test-machine',
+        localPath: join(env.home, 'sessions', 'default'),
+        projectPath: '/elsewhere/project',
+        updatedAt: stored.workspaces[0].hosts.TESTMACH.updatedAt,
+      } } }]);
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });

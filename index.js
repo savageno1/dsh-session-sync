@@ -709,9 +709,10 @@ class SessionRelayService extends Service {
     }
     // A session directory is an opaque bucket; the project path it belongs to
     // is kept beside it so pull does not have to ask the registry every time.
-    if (projectPath !== '' && this.projectPathForSessionDir(localPath) !== projectPath) {
-      throw new Error(`这个会话目录对应的项目路径是：${this.projectPathForSessionDir(localPath) || '未知'}`);
-    }
+    // The project path is whatever the mapping says it is: the registry is the
+    // fallback when the mapping leaves it empty, never a veto over an explicit
+    // choice — the card's editor lets a workspace be re-pointed at another
+    // project directory on this machine.
     const config = await this.identity();
     if (config.targetDir === '') throw new Error('还没有设定接力文件夹。');
     const { index } = await this.readWorkspaces();
