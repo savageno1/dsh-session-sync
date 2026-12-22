@@ -325,8 +325,18 @@ class SessionRelayService extends Service {
       const localPath = legacySessionDir !== ''
         ? legacySessionDir
         : (legacyProjectPath !== '' ? join(sessionsRoot(), projectKey(expand(legacyProjectPath))) : '');
+      // The legacy `path` is the project directory; a session directory given
+      // directly has to be resolved through the registry.
       if (localPath !== '' && row.hosts[machineId] === undefined) {
-        row.hosts[machineId] = { name: config.machineName, localPath, updatedAt: now };
+        const projectPath = legacyProjectPath !== ''
+          ? expand(legacyProjectPath)
+          : this.lookupProjectPath(localPath);
+        row.hosts[machineId] = {
+          name: config.machineName,
+          localPath,
+          ...(projectPath === '' ? {} : { projectPath }),
+          updatedAt: now,
+        };
         mapped += 1;
       }
     }
@@ -355,11 +365,15 @@ class SessionRelayService extends Service {
       }
     }
     // Index files written before `localPath` meant a session directory hold a
-    // project directory. Encode those once so push and pull read the right
-    // bucket; the check is cheap and the rewrite is idempotent.
-    if (config.machineId !== '' && this.normalizeLegacyLocalPaths(index, config.machineId)) {
-      await this.writeIndex(config.targetDir, index).catch(() => {});
-    }
+    // project directory, and before `projectPath` existed at all. Normalize and
+    // backfill once; both checks are idempotent.
+    let touched = false;
+    if (config.machineId !== '' && this.normalizeLegacyLocalPaths(index, config.machineId)) touched = true;
+    if (this.backfillProjectPaths(index)) touched = true;
+    if (touched) await this.writeIndex(config.targetDir, index).catch(() => {});
+    // Remember the live index so projectPathForSessionDir can answer from the
+    // mapping without re-reading the file.
+    this.index = index;
     return { index, created, error, machineId: config.machineId };
   }
 
@@ -377,9 +391,30 @@ class SessionRelayService extends Service {
       const current = expand(host.localPath).trim();
       if (current === '' || current.startsWith(root)) continue;
       try {
-        host.localPath = join(sessionsRoot(), projectKey(current));
+        const projectPath = current;
+        host.localPath = join(sessionsRoot(), projectKey(projectPath));
+        if (typeof host.projectPath !== 'string' || host.projectPath === '') host.projectPath = projectPath;
         changed = true;
       } catch { /* not a project path; leave it as written */ }
+    }
+    return changed;
+  }
+
+  /**
+   * Fill in `projectPath` on slots written before the field existed, using the
+   * registry lookup that is still available today.
+   * @returns {boolean} whether anything changed.
+   */
+  backfillProjectPaths(index) {
+    let changed = false;
+    for (const row of index.workspaces) {
+      for (const host of Object.values(row.hosts ?? {})) {
+        if (typeof host.projectPath === 'string' && host.projectPath !== '') continue;
+        const found = this.lookupProjectPath(String(host.localPath ?? ''));
+        if (found === '') continue;
+        host.projectPath = found;
+        changed = true;
+      }
     }
     return changed;
   }
@@ -417,7 +452,9 @@ class SessionRelayService extends Service {
         .map((name) => ({
           title: titles.get(name) ?? name,
           path: join(root, name),
-          projectPath: this.projectPathForSessionDir(join(root, name)),
+          // Straight from the registry: the picker is how a new mapping gets
+          // its project path, so it must not depend on the index holding one.
+          projectPath: this.lookupProjectPath(join(root, name)),
         }))
         .sort((a, b) => a.title.localeCompare(b.title)),
     };
@@ -477,14 +514,21 @@ class SessionRelayService extends Service {
     let folder = '';
     try { folder = safeFolderName(String(input?.folder ?? '')); } catch { folder = ''; }
     const localPath = expand(String(input?.localPath ?? '')).trim();
+    const projectPath = expand(String(input?.projectPath ?? '')).trim();
     if (folder === '') throw new Error('工作区目录名称无效。');
     if (localPath === '') throw new Error('本机工作区路径无效。');
     if (!isAbsolute(localPath)) throw new Error('本机工作区路径必须是绝对路径。');
+    if (projectPath !== '' && !isAbsolute(projectPath)) throw new Error('项目路径必须是绝对路径。');
     // The index stores the Host's session directory for the workspace. A
     // project directory here would be encoded again by localBucket() and point
     // at a directory the Host never writes to.
     if (!localPath.startsWith(`${sessionsRoot()}/`)) {
       throw new Error(`本机工作区路径要在会话目录下：${sessionsRoot()}`);
+    }
+    // A session directory is an opaque bucket; the project path it belongs to
+    // is kept beside it so pull does not have to ask the registry every time.
+    if (projectPath !== '' && this.projectPathForSessionDir(localPath) !== projectPath) {
+      throw new Error(`这个会话目录对应的项目路径是：${this.projectPathForSessionDir(localPath) || '未知'}`);
     }
     const config = await this.identity();
     if (config.targetDir === '') throw new Error('还没有设定接力文件夹。');
@@ -496,9 +540,18 @@ class SessionRelayService extends Service {
       row = { folder, createdAt: now, hosts: {} };
       index.workspaces.push(row);
     }
-    row.hosts[config.machineId] = { name: config.machineName, localPath, updatedAt: now };
+    const previous = row.hosts[config.machineId];
+    const resolvedProjectPath = projectPath !== ''
+      ? projectPath
+      : (previous?.projectPath ?? this.projectPathForSessionDir(localPath));
+    row.hosts[config.machineId] = {
+      name: config.machineName,
+      localPath,
+      ...(resolvedProjectPath === '' ? {} : { projectPath: resolvedProjectPath }),
+      updatedAt: now,
+    };
     await this.writeIndex(config.targetDir, index);
-    return { folder, localPath, relayPath: join(config.targetDir, SESSIONS_DIR, folder) };
+    return { folder, localPath, projectPath: resolvedProjectPath, relayPath: join(config.targetDir, SESSIONS_DIR, folder) };
   }
 
   /**
@@ -555,6 +608,23 @@ class SessionRelayService extends Service {
    * @returns {string} the project directory, or '' when the Host does not own it.
    */
   projectPathForSessionDir(sessionDir) {
+    const fromRegistry = this.lookupProjectPath(sessionDir);
+    if (fromRegistry !== '') return fromRegistry;
+    // Older indexes carry no project path. Fall back to the mapping's own
+    // record of it, which is what pull needs when the workspace is no longer
+    // registered on this Host.
+    for (const row of this.index?.workspaces ?? []) {
+      for (const host of Object.values(row.hosts ?? {})) {
+        if (String(host.localPath ?? '') === sessionDir && typeof host.projectPath === 'string') {
+          return host.projectPath;
+        }
+      }
+    }
+    return '';
+  }
+
+  /** The project path the registry reports for a session directory, or ''. */
+  lookupProjectPath(sessionDir) {
     let registry;
     try { registry = this.ctx.get('workspaceRegistry'); } catch { registry = undefined; }
     if (registry === undefined || typeof registry.list !== 'function') return '';

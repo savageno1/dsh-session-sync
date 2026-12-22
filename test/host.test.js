@@ -180,6 +180,41 @@ test('pull backs up the local side, replaces it and rewrites every header', asyn
   }
 });
 
+test('pull rewrites cwd from the mapping projectPath without asking the registry', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      // The index knows both sides of the mapping up front.
+      writeFileSync(indexFile(env), JSON.stringify({
+        version: 1,
+        workspaces: [{ folder: 'casz', createdAt: '2026-01-01T00:00:00.000Z', hosts: {
+          TESTMACH: { name: 'test-machine', localPath: env.sessionDir, projectPath: env.local, updatedAt: '2026-01-01T00:00:00.000Z' },
+        } }],
+      }));
+      writeLog(join(relayBucket(env), 'session-a'), 'session-a', '/elsewhere/casz');
+      const attached = [];
+      // No registry entry for this session directory: only the mapping answers.
+      const ctx = new Context();
+      ctx.provide('sessions', { get: () => undefined, list: () => [] });
+      ctx.provide('workspaceRegistry', {
+        list: () => [],
+        async resolveByPath(path) { return { async attachSession(id) { attached.push({ path, id }) } } },
+        async create(path) { return this.resolveByPath(path) },
+      });
+      const relay = new Relay(ctx, {
+        targetDir: env.shared, machineName: 'test-machine', machineId: 'TESTMACH', workspaces: [],
+      });
+
+      const pulled = await relay.pull();
+      assert.equal(pulled.ok, 1);
+      assert.equal((await readSessionHeader(join(localBucket(env), 'session-a'))).cwd, env.local);
+      assert.deepEqual(attached.map((row) => row.path), [env.local]);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
 test('pull refuses a workspace that has a live session', async () => {
   const env = setup();
   try {
@@ -232,11 +267,34 @@ test('adding and removing a mapping rewrites the index', async () => {
       let value = await relay.workspaces();
       assert.equal(value.rows[0].mapped, true);
       assert.equal(value.rows[0].localPath, env.sessionDir);
+      // The project path travels with the mapping so pull never needs the
+      // registry to work out what the session directory belongs to.
+      const stored = JSON.parse(readFileSync(indexFile(env), 'utf8'));
+      assert.equal(stored.workspaces[0].hosts.TESTMACH.projectPath, env.local);
 
       await relay.removeWorkspace({ folder: 'casz' });
       value = await relay.workspaces();
       // No machine maps it any more, so the folder leaves the index.
       assert.deepEqual(value.rows, []);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('a project path that does not belong to the session directory is refused', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const relay = relayFor(env, [], { workspaces: [] });
+      await assert.rejects(
+        () => relay.addWorkspace({ folder: 'casz', localPath: env.sessionDir, projectPath: '/somewhere/else' }),
+        /对应的项目路径是/,
+      );
+      await assert.rejects(
+        () => relay.addWorkspace({ folder: 'casz', localPath: env.local }),
+        /要在会话目录下/,
+      );
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });
