@@ -338,10 +338,14 @@ class SessionRelayService extends Service {
     const config = await this.identity();
     const target = config.targetDir;
     const { index, created, error, machineId } = await this.readWorkspaces();
+    // Read the revision after every write this call may have made (identity
+    // minting, legacy migration), so a caller can save against a fresh one.
+    const descriptor = this.settingsCtx?.describe?.().find((row) => row.ns === 'session-relay');
+    const revision = descriptor ? descriptor.revision : 0;
     if (index === null) {
       return {
         targetDir: target, machineId, machineName: config.machineName,
-        exists: false, created, error, indexPath: this.indexFile(target), rows: [],
+        exists: false, created, error, indexPath: this.indexFile(target), revision, rows: [],
       };
     }
     const rows = index.workspaces.map((row) => {
@@ -369,7 +373,7 @@ class SessionRelayService extends Service {
     });
     return {
       targetDir: target, machineId, machineName: config.machineName,
-      exists: true, created, error: '', indexPath: this.indexFile(target), rows,
+      exists: true, created, error: '', indexPath: this.indexFile(target), revision, rows,
     };
   }
 

@@ -72,6 +72,27 @@ const localBucket = (env) => join(env.home, 'sessions', projectKey(env.local));
 const relayBucket = (env) => join(env.shared, 'sessions', 'casz');
 const indexFile = (env) => join(env.shared, 'relay-index.json');
 
+/**
+ * A settings service that behaves like the real one: it mutates the config
+ * object in place, bumps a revision on every write, and refuses a write whose
+ * `expectedRevision` is stale.
+ */
+function fakeSettings(config) {
+  const state = { revision: 1, updates: [] };
+  return {
+    state,
+    async update(ns, patch, expected) {
+      if (typeof expected === 'number' && expected !== state.revision) {
+        throw new Error(`settings namespace "${ns}" changed since it was read (expected revision ${expected}, now ${state.revision})`);
+      }
+      Object.assign(config, patch);
+      state.revision += 1;
+      state.updates.push(patch);
+    },
+    describe: () => [{ ns: 'session-relay', revision: state.revision }],
+  };
+}
+
 test('push copies the whole local bucket and creates the index on first use', async () => {
   const env = setup();
   try {
@@ -276,6 +297,45 @@ test('two machines sharing one relay folder exchange a workspace', async () => {
       } finally {
         process.env.DSH_HOME = previous;
       }
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('the workspaces list reports the revision after its own writes', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      // The shape the real profile uses: identity empty, legacy mappings with
+      // the old `path` spelling.
+      const config = {
+        targetDir: env.shared,
+        machineName: '',
+        machineId: '',
+        workspaces: [{ name: 'casz', path: env.local, repo: '', branch: 'main' }],
+      };
+      const ctx = new Context();
+      ctx.provide('sessions', { get: () => undefined });
+      const relay = new Relay(ctx, config);
+      const settings = fakeSettings(config);
+      relay.settingsCtx = settings;
+
+      const value = await relay.workspaces();
+      // Identity minted (one write) + legacy list folded and cleared (another).
+      assert.equal(settings.state.revision, 3);
+      assert.equal(value.revision, 3);
+      assert.equal(value.machineId.length, 8);
+      assert.equal(value.rows[0].localPath, env.local);
+      assert.deepEqual(config.workspaces, []);
+
+      // Saving against the reported revision succeeds; a stale one is refused.
+      const saved = await relay.writeConfig({ patch: { targetDir: env.shared }, expectedRevision: value.revision });
+      assert.equal(saved.revision, 4);
+      await assert.rejects(
+        () => relay.writeConfig({ patch: { targetDir: env.shared }, expectedRevision: value.revision }),
+        /changed since it was read/,
+      );
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });
