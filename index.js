@@ -42,6 +42,7 @@ const Config = z.object({
 });
 
 const API_ROOT = '/api/session-relay';
+const SETTINGS_NS = 'session-relay';
 const INDEX_FILE = 'relay-index.json';
 const INDEX_VERSION = 1;
 const SESSIONS_DIR = 'sessions';
@@ -145,22 +146,22 @@ class SessionRelayService extends Service {
   // ---- config ------------------------------------------------------------
 
   /**
-   * The config object handed to the constructor is a snapshot. A volatile
-   * settings edit replaces the fiber's effective config instead of mutating the
-   * object the plugin was activated with, so reading the snapshot makes a save
-   * invisible to every later call. Read the live one, and keep the snapshot in
-   * step as a fallback for the moment before activation.
-   * @returns {object} the config in effect right now.
+   * The settings service's descriptor for this plugin. Its `value` is the live
+   * config: Cordis hands the plugin a snapshot at activation and a volatile
+   * settings edit replaces the fiber's effective config rather than mutating
+   * that snapshot, so the snapshot alone goes stale after a save.
+   * @returns {object | null} the descriptor, or null before settings arrives.
    */
-  currentConfig() {
-    const fiber = this.ctx && this.ctx.fiber;
-    const effective = fiber ? fiber.effectiveConfig : undefined;
-    if (effective !== null && typeof effective === 'object') return effective;
-    return this.config;
+  descriptor() {
+    try {
+      return this.settingsCtx?.describe?.().find((row) => row.ns === SETTINGS_NS) ?? null;
+    } catch { return null; }
   }
 
   readConfig() {
-    const raw = plain(this.currentConfig()) || {};
+    const live = this.descriptor();
+    const source = live && live.value !== undefined && live.value !== null ? live.value : this.config;
+    const raw = plain(source) || {};
     return {
       targetDir: typeof raw.targetDir === 'string' ? raw.targetDir.trim() : '',
       machineName: typeof raw.machineName === 'string' ? raw.machineName.trim() : '',
@@ -181,15 +182,14 @@ class SessionRelayService extends Service {
     if (config.machineName === '') patch.machineName = hostname();
     if (Object.keys(patch).length === 0) return config;
     try {
-      await this.settingsCtx?.update('session-relay', patch);
-      this.config = { ...plain(this.currentConfig()), ...patch };
+      await this.settingsCtx?.update(SETTINGS_NS, patch);
     } catch { /* read-only fallback */ }
     return { ...config, ...patch };
   }
 
   async describeConfig() {
     const config = await this.identity();
-    const descriptor = this.settingsCtx?.describe?.().find((row) => row.ns === 'session-relay');
+    const descriptor = this.descriptor();
     return {
       config,
       revision: descriptor ? descriptor.revision : 0,
@@ -202,10 +202,8 @@ class SessionRelayService extends Service {
     const next = { ...patch };
     if (typeof next.machineId === 'string') next.machineId = next.machineId.trim().toUpperCase();
     if (typeof next.targetDir === 'string') next.targetDir = next.targetDir.trim();
-    await this.settingsCtx?.update('session-relay', next, input ? input.expectedRevision : undefined);
-    // Keep the fallback snapshot in step with what was just written.
-    this.config = { ...plain(this.currentConfig()), ...next };
-    const descriptor = this.settingsCtx?.describe?.().find((row) => row.ns === 'session-relay');
+    await this.settingsCtx?.update(SETTINGS_NS, next, input ? input.expectedRevision : undefined);
+    const descriptor = this.descriptor();
     return { config: this.readConfig(), revision: descriptor ? descriptor.revision : 0 };
   }
 
@@ -344,12 +342,32 @@ class SessionRelayService extends Service {
         await this.writeIndex(config.targetDir, index).catch(() => {});
         // The legacy list has been folded in; drop it so the panel is the only
         // writer from here on.
-        await this.settingsCtx?.update('session-relay', { workspaces: [] }).catch((reason) => {
+        await this.settingsCtx?.update(SETTINGS_NS, { workspaces: [] }).catch((reason) => {
           this.ctx?.logger?.warn?.(`session-relay: legacy workspace list could not be cleared: ${messageOf(reason)}`);
         });
       }
     }
     return { index, created, error, machineId: config.machineId };
+  }
+
+  /**
+   * The workspaces DSH has registered on this machine, for the mapping
+   * dialog's picker. The registry is the authority on what a workspace is
+   * here, so the panel does not have to guess from session headers.
+   * @returns {{ rows: { title: string, path: string }[] }}
+   */
+  localWorkspaces() {
+    let registry;
+    try { registry = this.ctx.get('workspaceRegistry'); } catch { registry = undefined; }
+    if (registry === undefined || typeof registry.list !== 'function') return { rows: [] };
+    let rows;
+    try { rows = registry.list(); } catch { return { rows: [] }; }
+    return {
+      rows: rows
+        .map((item) => ({ title: String(item.title ?? ''), path: String(item.path ?? '') }))
+        .filter((item) => item.path !== '')
+        .sort((a, b) => a.title.localeCompare(b.title)),
+    };
   }
 
   /**
@@ -362,7 +380,7 @@ class SessionRelayService extends Service {
     const { index, created, error, machineId } = await this.readWorkspaces();
     // Read the revision after every write this call may have made (identity
     // minting, legacy migration), so a caller can save against a fresh one.
-    const descriptor = this.settingsCtx?.describe?.().find((row) => row.ns === 'session-relay');
+    const descriptor = this.descriptor();
     const revision = descriptor ? descriptor.revision : 0;
     if (index === null) {
       return {
@@ -804,6 +822,7 @@ class SessionRelayService extends Service {
         { path: `${API_ROOT}/config`, operation: async () => this.describeConfig() },
         { path: `${API_ROOT}/config/update`, operation: async (input) => this.writeConfig(input) },
         { path: `${API_ROOT}/workspaces`, operation: async () => this.workspaces() },
+        { path: `${API_ROOT}/workspaces/local`, operation: async () => this.localWorkspaces() },
         { path: `${API_ROOT}/workspaces/add`, operation: async (input) => this.addWorkspace(input) },
         { path: `${API_ROOT}/workspaces/remove`, operation: async (input) => this.removeWorkspace(input) },
         { path: `${API_ROOT}/push`, operation: async (input) => this.push(input) },

@@ -356,12 +356,14 @@ test('a volatile settings update is visible to the next read', async () => {
         async create(path) { return this.resolveByPath(path) },
         async indexHeaders() {},
       });
-      // Cordis hands the plugin a snapshot; a settings edit replaces the
-      // fiber's effective config instead of mutating that snapshot.
+      // Cordis hands the plugin a snapshot at activation; a settings edit
+      // replaces the descriptor's value instead of mutating that snapshot.
       const relay = new Relay(ctx, { targetDir: '', machineName: '', machineId: '', workspaces: [] });
-      ctx.fiber._effectiveConfig = {
-        targetDir: env.shared, machineName: 'macos', machineId: 'MACHINEA', workspaces: [],
+      const live = { value: { targetDir: '', machineName: '', machineId: '', workspaces: [] }, revision: 1 };
+      relay.settingsCtx = {
+        describe: () => [{ ns: 'session-relay', value: live.value, revision: live.revision }],
       };
+      live.value = { targetDir: env.shared, machineName: 'macos', machineId: 'MACHINEA', workspaces: [] };
       assert.equal(relay.readConfig().targetDir, env.shared);
       const ws = await relay.workspaces();
       assert.equal(ws.error, '');
@@ -382,23 +384,46 @@ test('a saved target directory is what the next read returns', async () => {
       const relay = new Relay(ctx, {
         targetDir: '', machineName: 'macos', machineId: 'MACHINEA', workspaces: [],
       });
-      ctx.fiber._effectiveConfig = {
-        targetDir: '', machineName: 'macos', machineId: 'MACHINEA', workspaces: [],
-      };
-      // A settings write replaces the fiber's effective config, exactly as a
-      // real volatile update does.
+      // A settings write replaces the descriptor's value, exactly as a real
+      // volatile update does.
+      const live = { value: { targetDir: '', machineName: 'macos', machineId: 'MACHINEA', workspaces: [] } };
       relay.settingsCtx = {
         async update(ns, patch) {
-          ctx.fiber._effectiveConfig = { ...ctx.fiber._effectiveConfig, ...patch };
+          live.value = { ...live.value, ...patch };
           revision += 1;
         },
-        describe() { return [{ ns: 'session-relay', revision }] },
+        describe() { return [{ ns: 'session-relay', value: live.value, revision }] },
       };
       const saved = await relay.writeConfig({ patch: { targetDir: env.shared }, expectedRevision: revision });
       assert.equal(saved.config.targetDir, env.shared);
       const again = await relay.describeConfig();
       assert.equal(again.config.targetDir, env.shared);
       assert.equal(again.revision, revision);
+    });
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test('localWorkspaces lists the registered workspaces sorted by title', async () => {
+  const env = setup();
+  try {
+    await withHome(env, async () => {
+      const ctx = new Context();
+      ctx.provide('sessions', { get: () => undefined, list: () => [] });
+      ctx.provide('workspaceRegistry', {
+        list: () => [
+          { title: 'zeta', path: '/tmp/zeta' },
+          { title: 'alpha', path: '/tmp/alpha' },
+          { title: '', path: '' },
+        ],
+      });
+      const relay = new Relay(ctx, { targetDir: env.shared, machineName: 'm', machineId: 'MACHINEA', workspaces: [] });
+      const value = relay.localWorkspaces();
+      assert.deepEqual(value.rows, [
+        { title: 'alpha', path: '/tmp/alpha' },
+        { title: 'zeta', path: '/tmp/zeta' },
+      ]);
     });
   } finally {
     rmSync(env.root, { recursive: true, force: true });
